@@ -1,0 +1,9 @@
+/target
+/renders
+*.stl
+*.glb
+*.obj
+*.png
+*.DS_Store
+Thumbs.db
+

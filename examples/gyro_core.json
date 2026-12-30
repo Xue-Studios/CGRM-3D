@@ -1,0 +1,331 @@
+{
+  "title": "CSG GYROSCOPIC CAGE & FLOATING CORE",
+  "resolution": 84,
+  "density_g_cm3": 1.24,
+  "root": {
+    "op": "union",
+    "translate": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "rotate_deg": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "scale": 1.0,
+    "color": null,
+    "size": null,
+    "radius": null,
+    "radius_bottom": null,
+    "radius_top": null,
+    "major_radius": null,
+    "minor_radius": null,
+    "height": null,
+    "round": null,
+    "smooth_k": 0.7,
+    "count": null,
+    "array_radius": null,
+    "axis": null,
+    "thickness": null,
+    "children": [
+      {
+        "op": "subtract",
+        "translate": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotate_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": 1.0,
+        "color": null,
+        "size": null,
+        "radius": null,
+        "radius_bottom": null,
+        "radius_top": null,
+        "major_radius": null,
+        "minor_radius": null,
+        "height": null,
+        "round": null,
+        "smooth_k": 0.0,
+        "count": null,
+        "array_radius": null,
+        "axis": null,
+        "thickness": null,
+        "children": [
+          {
+            "op": "intersect",
+            "translate": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "rotate_deg": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "scale": 1.0,
+            "color": null,
+            "size": null,
+            "radius": null,
+            "radius_bottom": null,
+            "radius_top": null,
+            "major_radius": null,
+            "minor_radius": null,
+            "height": null,
+            "round": null,
+            "smooth_k": 0.0,
+            "count": null,
+            "array_radius": null,
+            "axis": null,
+            "thickness": null,
+            "children": [
+              {
+                "op": "box",
+                "translate": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "rotate_deg": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "scale": 1.0,
+                "color": "#14B8A6",
+                "size": [
+                  36.0,
+                  36.0,
+                  36.0
+                ],
+                "radius": null,
+                "radius_bottom": null,
+                "radius_top": null,
+                "major_radius": null,
+                "minor_radius": null,
+                "height": null,
+                "round": 2.0,
+                "smooth_k": 0.0,
+                "count": null,
+                "array_radius": null,
+                "axis": null,
+                "thickness": null,
+                "children": []
+              },
+              {
+                "op": "sphere",
+                "translate": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "rotate_deg": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "scale": 1.0,
+                "color": "#2DD4BF",
+                "size": null,
+                "radius": 23.5,
+                "radius_bottom": null,
+                "radius_top": null,
+                "major_radius": null,
+                "minor_radius": null,
+                "height": null,
+                "round": null,
+                "smooth_k": 0.0,
+                "count": null,
+                "array_radius": null,
+                "axis": null,
+                "thickness": null,
+                "children": []
+              }
+            ]
+          },
+          {
+            "op": "cylinder",
+            "translate": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "rotate_deg": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "scale": 1.0,
+            "color": "#0F766E",
+            "size": null,
+            "radius": 11.0,
+            "radius_bottom": null,
+            "radius_top": null,
+            "major_radius": null,
+            "minor_radius": null,
+            "height": 50.0,
+            "round": null,
+            "smooth_k": 0.0,
+            "count": null,
+            "array_radius": null,
+            "axis": null,
+            "thickness": null,
+            "children": []
+          },
+          {
+            "op": "cylinder",
+            "translate": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "rotate_deg": [
+              0.0,
+              0.0,
+              90.0
+            ],
+            "scale": 1.0,
+            "color": "#0F766E",
+            "size": null,
+            "radius": 11.0,
+            "radius_bottom": null,
+            "radius_top": null,
+            "major_radius": null,
+            "minor_radius": null,
+            "height": 50.0,
+            "round": null,
+            "smooth_k": 0.0,
+            "count": null,
+            "array_radius": null,
+            "axis": null,
+            "thickness": null,
+            "children": []
+          },
+          {
+            "op": "cylinder",
+            "translate": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "rotate_deg": [
+              90.0,
+              0.0,
+              0.0
+            ],
+            "scale": 1.0,
+            "color": "#0F766E",
+            "size": null,
+            "radius": 11.0,
+            "radius_bottom": null,
+            "radius_top": null,
+            "major_radius": null,
+            "minor_radius": null,
+            "height": 50.0,
+            "round": null,
+            "smooth_k": 0.0,
+            "count": null,
+            "array_radius": null,
+            "axis": null,
+            "thickness": null,
+            "children": []
+          }
+        ]
+      },
+      {
+        "op": "sphere",
+        "translate": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotate_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": 1.0,
+        "color": "#F59E0B",
+        "size": null,
+        "radius": 9.2,
+        "radius_bottom": null,
+        "radius_top": null,
+        "major_radius": null,
+        "minor_radius": null,
+        "height": null,
+        "round": null,
+        "smooth_k": 0.0,
+        "count": null,
+        "array_radius": null,
+        "axis": null,
+        "thickness": null,
+        "children": []
+      },
+      {
+        "op": "torus",
+        "translate": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotate_deg": [
+          90.0,
+          0.0,
+          0.0
+        ],
+        "scale": 1.0,
+        "color": "#FBBF24",
+        "size": null,
+        "radius": null,
+        "radius_bottom": null,
+        "radius_top": null,
+        "major_radius": 13.2,
+        "minor_radius": 1.8,
+        "height": null,
+        "round": null,
+        "smooth_k": 0.0,
+        "count": null,
+        "array_radius": null,
+        "axis": null,
+        "thickness": null,
+        "children": []
+      },
+      {
+        "op": "torus",
+        "translate": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotate_deg": [
+          0.0,
+          0.0,
+          90.0
+        ],
+        "scale": 1.0,
+        "color": "#FBBF24",
+        "size": null,
+        "radius": null,
+        "radius_bottom": null,
+        "radius_top": null,
+        "major_radius": 13.2,
+        "minor_radius": 1.8,
+        "height": null,
+        "round": null,
+        "smooth_k": 0.0,
+        "count": null,
+        "array_radius": null,
+        "axis": null,
+        "thickness": null,
+        "children": []
+      }
+    ]
+  }
+}

@@ -1,0 +1,307 @@
+{
+  "title": "BEARING MOUNTING FLANGE (FILLETED GUSSETS)",
+  "resolution": 84,
+  "density_g_cm3": 2.7,
+  "root": {
+    "op": "subtract",
+    "translate": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "rotate_deg": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "scale": 1.0,
+    "color": null,
+    "size": null,
+    "radius": null,
+    "radius_bottom": null,
+    "radius_top": null,
+    "major_radius": null,
+    "minor_radius": null,
+    "height": null,
+    "round": null,
+    "smooth_k": 0.0,
+    "count": null,
+    "array_radius": null,
+    "axis": null,
+    "thickness": null,
+    "children": [
+      {
+        "op": "union",
+        "translate": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotate_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": 1.0,
+        "color": null,
+        "size": null,
+        "radius": null,
+        "radius_bottom": null,
+        "radius_top": null,
+        "major_radius": null,
+        "minor_radius": null,
+        "height": null,
+        "round": null,
+        "smooth_k": 2.8,
+        "count": null,
+        "array_radius": null,
+        "axis": null,
+        "thickness": null,
+        "children": [
+          {
+            "op": "box",
+            "translate": [
+              0.0,
+              -14.0,
+              0.0
+            ],
+            "rotate_deg": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "scale": 1.0,
+            "color": "#3B82F6",
+            "size": [
+              56.0,
+              7.0,
+              56.0
+            ],
+            "radius": null,
+            "radius_bottom": null,
+            "radius_top": null,
+            "major_radius": null,
+            "minor_radius": null,
+            "height": null,
+            "round": 2.5,
+            "smooth_k": 0.0,
+            "count": null,
+            "array_radius": null,
+            "axis": null,
+            "thickness": null,
+            "children": []
+          },
+          {
+            "op": "cylinder",
+            "translate": [
+              0.0,
+              2.0,
+              0.0
+            ],
+            "rotate_deg": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "scale": 1.0,
+            "color": "#60A5FA",
+            "size": null,
+            "radius": 15.0,
+            "radius_bottom": null,
+            "radius_top": null,
+            "major_radius": null,
+            "minor_radius": null,
+            "height": 32.0,
+            "round": 1.6,
+            "smooth_k": 0.0,
+            "count": null,
+            "array_radius": null,
+            "axis": null,
+            "thickness": null,
+            "children": []
+          },
+          {
+            "op": "torus",
+            "translate": [
+              0.0,
+              14.5,
+              0.0
+            ],
+            "rotate_deg": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "scale": 1.0,
+            "color": "#93C5FD",
+            "size": null,
+            "radius": null,
+            "radius_bottom": null,
+            "radius_top": null,
+            "major_radius": 15.5,
+            "minor_radius": 2.6,
+            "height": null,
+            "round": null,
+            "smooth_k": 0.0,
+            "count": null,
+            "array_radius": null,
+            "axis": null,
+            "thickness": null,
+            "children": []
+          },
+          {
+            "op": "polar_array",
+            "translate": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "rotate_deg": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "scale": 1.0,
+            "color": null,
+            "size": null,
+            "radius": null,
+            "radius_bottom": null,
+            "radius_top": null,
+            "major_radius": null,
+            "minor_radius": null,
+            "height": null,
+            "round": null,
+            "smooth_k": 0.0,
+            "count": 4,
+            "array_radius": 0.0,
+            "axis": "y",
+            "thickness": null,
+            "children": [
+              {
+                "op": "box",
+                "translate": [
+                  15.5,
+                  -5.0,
+                  0.0
+                ],
+                "rotate_deg": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "scale": 1.0,
+                "color": "#2563EB",
+                "size": [
+                  12.0,
+                  18.0,
+                  4.0
+                ],
+                "radius": null,
+                "radius_bottom": null,
+                "radius_top": null,
+                "major_radius": null,
+                "minor_radius": null,
+                "height": null,
+                "round": 0.8,
+                "smooth_k": 0.0,
+                "count": null,
+                "array_radius": null,
+                "axis": null,
+                "thickness": null,
+                "children": []
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "op": "cylinder",
+        "translate": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotate_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": 1.0,
+        "color": "#F59E0B",
+        "size": null,
+        "radius": 9.0,
+        "radius_bottom": null,
+        "radius_top": null,
+        "major_radius": null,
+        "minor_radius": null,
+        "height": 50.0,
+        "round": null,
+        "smooth_k": 0.0,
+        "count": null,
+        "array_radius": null,
+        "axis": null,
+        "thickness": null,
+        "children": []
+      },
+      {
+        "op": "polar_array",
+        "translate": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotate_deg": [
+          0.0,
+          45.0,
+          0.0
+        ],
+        "scale": 1.0,
+        "color": null,
+        "size": null,
+        "radius": null,
+        "radius_bottom": null,
+        "radius_top": null,
+        "major_radius": null,
+        "minor_radius": null,
+        "height": null,
+        "round": null,
+        "smooth_k": 0.0,
+        "count": 4,
+        "array_radius": 28.5,
+        "axis": "y",
+        "thickness": null,
+        "children": [
+          {
+            "op": "cylinder",
+            "translate": [
+              0.0,
+              -14.0,
+              0.0
+            ],
+            "rotate_deg": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "scale": 1.0,
+            "color": "#FBBF24",
+            "size": null,
+            "radius": 3.2,
+            "radius_bottom": null,
+            "radius_top": null,
+            "major_radius": null,
+            "minor_radius": null,
+            "height": 18.0,
+            "round": null,
+            "smooth_k": 0.0,
+            "count": null,
+            "array_radius": null,
+            "axis": null,
+            "thickness": null,
+            "children": []
+          }
+        ]
+      }
+    ]
+  }
+}
