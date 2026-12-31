@@ -16,8 +16,33 @@ pub struct MaterialProps {
     pub default_color: String,
 }
 
+/// Names of the table, as they appear in the result.
+pub const MATERIALS: [&str; 13] = [
+    "pla", "petg", "abs", "aluminum_6061", "steel_304", "titanium_ti64", "copper", "brass", "carbon_fiber", "oak_wood",
+    "glass", "water", "silicon",
+];
+
+/// The material of a request. A name outside the table needs its density: it used to
+/// weigh as PLA without a word.
+pub fn resolve_material(name: Option<&str>, density: Option<f64>) -> Result<MaterialProps, String> {
+    if let Some(d) = density {
+        if !(d > 0.0 && d <= 25.0) {
+            return Err(format!("density_g_cm3 is {d}. It must be over 0 and up to 25 (steel is 7.9)."));
+        }
+    }
+    let props = lookup_material(name, density.unwrap_or(1.24));
+    let known = MATERIALS.contains(&props.name.as_str());
+    match (name, density) {
+        (Some(n), None) if !known => Err(format!("Material '{n}' is not in the table. Use one of: {}; or give its density_g_cm3 as well.", MATERIALS.join(", "))),
+        (Some(n), Some(d)) if known && (d - props.density_g_cm3).abs() > 0.01 * props.density_g_cm3 => {
+            Err(format!("'{n}' weighs {} g/cm3 in the table and density_g_cm3 says {d}. Give only one of them.", props.density_g_cm3))
+        }
+        _ => Ok(props),
+    }
+}
+
 pub fn lookup_material(name: Option<&str>, fallback_density: f64) -> MaterialProps {
-    let key = name.unwrap_or("").trim().to_ascii_lowercase();
+    let key = name.unwrap_or("").trim().to_ascii_lowercase().replace([' ', '-'], "_");
     match key.as_str() {
         "pla" => MaterialProps {
             name: "pla".into(),
@@ -46,7 +71,7 @@ pub fn lookup_material(name: Option<&str>, fallback_density: f64) -> MaterialPro
             melting_point_k: 483.0,
             default_color: "#F59E0B".into(),
         },
-        "aluminum" | "aluminium" | "al" | "aluminum_6061" | "al6061" => MaterialProps {
+        "aluminum" | "aluminium" | "al" | "aluminum_6061" | "aluminium_6061" | "al6061" | "al_6061" => MaterialProps {
             name: "aluminum_6061".into(),
             density_g_cm3: 2.70,
             youngs_modulus_gpa: 68.9,
@@ -55,7 +80,7 @@ pub fn lookup_material(name: Option<&str>, fallback_density: f64) -> MaterialPro
             melting_point_k: 925.0,
             default_color: "#94A3B8".into(),
         },
-        "steel" | "steel_304" | "stainless" | "stainless_steel" => MaterialProps {
+        "steel" | "steel_304" | "stainless" | "stainless_steel" | "stainless_steel_304" => MaterialProps {
             name: "steel_304".into(),
             density_g_cm3: 7.93,
             youngs_modulus_gpa: 193.0,
@@ -138,7 +163,7 @@ pub fn lookup_material(name: Option<&str>, fallback_density: f64) -> MaterialPro
         },
         _ => MaterialProps {
             name: if key.is_empty() { "custom".into() } else { key },
-            density_g_cm3: fallback_density.clamp(0.1, 25.0),
+            density_g_cm3: fallback_density,
             youngs_modulus_gpa: 0.0,
             yield_strength_mpa: 0.0,
             thermal_k_w_mk: 0.0,

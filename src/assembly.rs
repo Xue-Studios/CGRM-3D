@@ -3,10 +3,11 @@
 
 use std::collections::BTreeMap;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::materials::{lookup_material, MaterialProps};
-use crate::mesh::{extract_mesh, ExtractedMesh};
+use crate::materials::{resolve_material, MaterialProps};
+use crate::mesh::{extract, sig7, ExtractedMesh, Triangle, MAX_MESH_WORK};
 use crate::scene::{compile_node, CompiledNode, PartSpec, Vec3};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,12 +29,13 @@ pub struct PartSummary {
 pub struct PairInteraction {
     pub part_a: String,
     pub part_b: String,
-    /// "COLLISION" | "TOUCHING" | "CLEARANCE"
+    /// "COLLISION" (overlap over 0.01 mm) | "TOUCHING" (within 0.01 mm) | "CLEARANCE"
     pub status: String,
     /// Positive = minimum clearance gap (mm); Negative = maximum penetration depth (mm).
     pub min_signed_gap_mm: f64,
     pub penetration_mm: f64,
     pub clearance_mm: f64,
+    /// Volume that both parts occupy, counted on a grid: good to a few percent.
     pub interference_mm3: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub contact_point_mm: Option<[f64; 3]>,
@@ -51,9 +53,14 @@ pub struct AssemblyReport {
     pub total_volume_cm3: f64,
     pub total_mass_g: f64,
     pub weighted_center_of_mass_mm: [f64; 3],
+    /// About the center of mass, each part with its own density.
+    pub inertia_diagonal_kg_m2: [f64; 3],
     pub support_footprint_xz_mm: [f64; 4], // [min_x, max_x, min_z, max_z]
+    /// The center of mass falls inside the outline of what rests on the ground, and the
+    /// assembly can lean at least one degree before it falls.
     pub tipping_stable: bool,
     pub any_collision: bool,
+    pub warnings: Vec<String>,
     pub parts: Vec<PartSummary>,
     pub interactions: Vec<PairInteraction>,
     /// Canonical SI quantities ready to assert directly into the core `CGRM` physics/chemistry engine.
@@ -62,6 +69,113 @@ pub struct AssemblyReport {
 
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
+}
+
+/// Name, material, shape and mesh of a part.
+type BuiltPart = (String, MaterialProps, CompiledNode, ExtractedMesh);
+
+/// Two parts closer than this, or overlapping by less, are touching.
+const CONTACT_MM: f64 = 0.01;
+
+/// Walks from `p` to where `f` is smallest nearby.
+fn descend(f: impl Fn(Vec3) -> f64, mut p: Vec3, mut step: f64) -> (f64, Vec3) {
+    let mut best = f(p);
+    while step > 1e-4 {
+        let before = best;
+        for (x, y, z) in [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)] {
+            for side in [step, -step] {
+                let q = p.add(Vec3::new(x, y, z).mul(side));
+                let v = f(q);
+                if v < best {
+                    best = v;
+                    p = q;
+                }
+            }
+        }
+        if best >= before - 1e-9 {
+            step *= 0.5;
+        }
+    }
+    (best, p)
+}
+
+/// Convex outline of the points (x, z), in order.
+fn outline(mut pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    pts.dedup();
+    let turn = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    let half = |it: &mut dyn Iterator<Item = [f64; 2]>| {
+        let mut h: Vec<[f64; 2]> = Vec::new();
+        for p in it {
+            while h.len() > 1 && turn(h[h.len() - 2], h[h.len() - 1], p) <= 0.0 {
+                h.pop();
+            }
+            h.push(p);
+        }
+        h.pop();
+        h
+    };
+    let mut hull = half(&mut pts.iter().copied());
+    hull.extend(half(&mut pts.iter().rev().copied()));
+    hull
+}
+
+/// How far `p` is inside the outline (negative: outside).
+fn margin(hull: &[[f64; 2]], p: [f64; 2]) -> f64 {
+    if hull.len() < 3 {
+        return -1.0;
+    }
+    (0..hull.len())
+        .map(|i| {
+            let (a, b) = (hull[i], hull[(i + 1) % hull.len()]);
+            let (dx, dz) = (b[0] - a[0], b[1] - a[1]);
+            (dx * (p[1] - a[1]) - dz * (p[0] - a[0])) / dx.hypot(dz)
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// What rests on the ground: the outline of the points of the parts just above their
+/// lowest height, and that height.
+fn footprint(parts: &[BuiltPart]) -> (Vec<[f64; 2]>, f64) {
+    let solid = |p: Vec3| parts.iter().map(|(_, _, node, _)| node.eval_dist(p)).fold(f64::INFINITY, f64::min);
+    let points = || parts.iter().flat_map(|(_, _, _, m)| m.triangles.iter().flat_map(|t| [t.v0, t.v1, t.v2]));
+    let cell = parts.iter().map(|(_, _, _, m)| m.diagnostics.voxel_size_mm).fold(0.0, f64::max);
+    let low = points().min_by(|a, b| a.y.total_cmp(&b.y)).unwrap_or_default();
+    // The mesh cuts round undersides a little short: look for the real lowest height.
+    let height = |x: f64, z: f64| {
+        let mut y = low.y - cell;
+        for _ in 0..200 {
+            let d = solid(Vec3::new(x, y, z));
+            if d < 1e-6 || y > low.y + cell {
+                break;
+            }
+            y += d;
+        }
+        y
+    };
+    let (ground, _) = descend(|p| height(p.x, p.z), low, cell);
+    // Just above the ground, in proportion to the size: a flat base shows whole and a ball
+    // shows hardly more than its point.
+    let top = parts.iter().map(|(_, _, node, _)| node.bounds_max.y).fold(ground, f64::max);
+    let level = ground + (1e-5 * (top - ground)).max(1e-5);
+    let rests = |x: f64, z: f64| solid(Vec3::new(x, level, z)) <= 0.0;
+
+    let near: Vec<[f64; 2]> = points().filter(|v| v.y < ground + 0.3 * cell).map(|v| [v.x, v.z]).collect();
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for p in &near {
+        for i in 0..2 {
+            lo[i] = lo[i].min(p[i]);
+            hi[i] = hi[i].max(p[i]);
+        }
+    }
+    const N: usize = 160;
+    let grid = (0..=N * N + 2 * N).map(|k| {
+        let at = |i: usize, n: usize| lo[i] + (hi[i] - lo[i]) * n as f64 / N as f64;
+        [at(0, k % (N + 1)), at(1, k / (N + 1))]
+    });
+    let pts: Vec<[f64; 2]> = near.iter().copied().chain(grid).collect();
+    let kept: Vec<Option<[f64; 2]>> = pts.into_par_iter().map(|p| if rests(p[0], p[1]) { Some(p) } else { None }).collect();
+    (outline(kept.into_iter().flatten().collect()), ground)
 }
 
 fn round2(v: f64) -> f64 {
@@ -78,28 +192,28 @@ fn analyze_pair(
     node_b: &CompiledNode,
     mesh_b: &ExtractedMesh,
 ) -> PairInteraction {
-    let mut min_gap = f64::INFINITY;
-    let mut best_pt = Vec3::default();
+    // Outside both parts the two distances add up to at least the gap, and exactly to it
+    // on the shortest line between them. Where the parts overlap, the sum is minus the
+    // depth of the overlap. So the smallest sum answers both.
+    let both = |p: Vec3| node_a.eval_dist(p) + node_b.eval_dist(p);
 
-    // 1. Sample surface vertices of A against exact SDF of B (and vice versa)
-    for tri in &mesh_a.triangles {
-        for &v in &[tri.v0, tri.v1, tri.v2] {
-            let db = node_b.eval_dist(v);
-            if db < min_gap {
-                min_gap = db;
-                best_pt = v;
-            }
-        }
-    }
-    for tri in &mesh_b.triangles {
-        for &v in &[tri.v0, tri.v1, tri.v2] {
-            let da = node_a.eval_dist(v);
-            if da < min_gap {
-                min_gap = da;
-                best_pt = v;
-            }
-        }
-    }
+    // 1. Start from the closest point of either mesh
+    let nearer = |a: (f64, Vec3), b: (f64, Vec3)| if b.0 < a.0 { b } else { a };
+    let far = (f64::INFINITY, Vec3::default());
+    let cell = mesh_a.diagnostics.voxel_size_mm.max(mesh_b.diagnostics.voxel_size_mm);
+    let center = |t: &Triangle| t.v0.add(t.v1).add(t.v2).mul(1.0 / 3.0);
+    let closest = |mesh: &ExtractedMesh, other: &CompiledNode| {
+        // A first look at a few triangles gives a distance to beat. The others are only
+        // measured when the box around the other part is not farther than that.
+        let first = mesh.triangles.iter().step_by(97).map(|t| (both(center(t)), center(t))).fold(far, nearer);
+        let to_box = |p: Vec3| {
+            let d = other.bounds_min.sub(p).max_comp(p.sub(other.bounds_max)).max_comp(Vec3::default());
+            d.len() - cell
+        };
+        mesh.triangles.iter().map(center).filter(|p| to_box(*p) <= first.0).map(|p| (both(p), p)).fold(first, nearer)
+    };
+    let (ca, cb) = (closest(mesh_a, node_b), closest(mesh_b, node_a));
+    let (mut min_gap, mut best_pt) = if ca.0 <= cb.0 { ca } else { cb };
 
     // 2. Check AABB overlap region for deep interior penetration & exact interference volume
     let ov_min = node_a.bounds_min.max_comp(node_b.bounds_min);
@@ -133,9 +247,8 @@ fn analyze_pair(
                     let db = node_b.eval_dist(p);
                     if db < 0.0 {
                         hit_count += 1;
-                        let pen = da.max(db); // negative; more negative = deeper inside both solids
-                        if pen < min_gap {
-                            min_gap = pen;
+                        if da + db < min_gap {
+                            min_gap = da + db;
                             best_pt = p;
                         }
                     }
@@ -145,9 +258,15 @@ fn analyze_pair(
         interference_mm3 = hit_count as f64 * voxel_vol;
     }
 
-    let (status, penetration_mm, clearance_mm) = if min_gap < -0.05 || interference_mm3 > 0.05 {
-        ("COLLISION", (-min_gap).max(0.0), 0.0)
-    } else if min_gap <= 0.15 {
+    // 3. From there, walk to the exact place
+    let (gap, pt) = descend(both, best_pt, cell);
+    if gap < min_gap {
+        (min_gap, best_pt) = (gap, pt);
+    }
+
+    let (status, penetration_mm, clearance_mm) = if min_gap < -CONTACT_MM {
+        ("COLLISION", -min_gap, 0.0)
+    } else if min_gap <= CONTACT_MM {
         ("TOUCHING", 0.0, min_gap.max(0.0))
     } else {
         ("CLEARANCE", 0.0, min_gap)
@@ -177,46 +296,44 @@ pub fn analyze_assembly(parts_spec: &[PartSpec], resolution: usize) -> Result<As
         return Err("Assembly supports up to 16 named parts.".into());
     }
 
-    let part_res = resolution.clamp(28, 108);
-    let mut compiled_parts: Vec<(String, MaterialProps, CompiledNode, ExtractedMesh)> = Vec::with_capacity(parts_spec.len());
-
-    for ps in parts_spec {
-        let mat = lookup_material(ps.material.as_deref(), ps.density_g_cm3.unwrap_or(1.24));
+    let max_work = MAX_MESH_WORK / parts_spec.len() as f64;
+    let build = |ps: &PartSpec| {
+        let mat = resolve_material(ps.material.as_deref(), ps.density_g_cm3)?;
         let mut root_spec = ps.root.clone();
         if root_spec.color.is_none() {
             root_spec.color = Some(mat.default_color.clone());
         }
         let node = compile_node(&root_spec, 0)?;
-        let mesh = extract_mesh(&node, &ps.name, part_res, mat.density_g_cm3)?;
-        compiled_parts.push((ps.name.clone(), mat, node, mesh));
+        let mesh = extract(&node, &ps.name, resolution, mat.density_g_cm3, false, max_work)?;
+        Ok((ps.name.clone(), mat, node, mesh))
+    };
+    // All of them run before looking at errors, so the one reported is always the first.
+    let built: Vec<Result<BuiltPart, String>> = parts_spec.par_iter().map(build).collect();
+    let mut compiled_parts: Vec<BuiltPart> = Vec::with_capacity(parts_spec.len());
+    for (ps, part) in parts_spec.iter().zip(built) {
+        compiled_parts.push(part.map_err(|e| format!("Part '{}': {e}", ps.name))?);
     }
 
     let mut total_mass_g = 0.0_f64;
     let mut total_vol_cm3 = 0.0_f64;
     let mut com_acc = Vec3::default();
-    let mut global_min_y = f64::INFINITY;
-    let mut max_voxel = 0.5_f64;
+    let mut warnings = Vec::new();
     let mut part_summaries = Vec::with_capacity(compiled_parts.len());
 
     for (name, mat, _, mesh) in &compiled_parts {
         let d = &mesh.diagnostics;
-        let mass = d.volume_cm3 * mat.density_g_cm3;
+        let mass = mesh.mass_props.volume / 1000.0 * mat.density_g_cm3;
         total_mass_g += mass;
-        total_vol_cm3 += d.volume_cm3;
-        com_acc = com_acc.add(Vec3::new(
-            d.center_of_mass_mm[0] * mass,
-            d.center_of_mass_mm[1] * mass,
-            d.center_of_mass_mm[2] * mass,
-        ));
-        global_min_y = global_min_y.min(d.bbox_min_mm[1]);
-        max_voxel = max_voxel.max(d.voxel_size_mm);
+        total_vol_cm3 += mesh.mass_props.volume / 1000.0;
+        com_acc = com_acc.add(mesh.mass_props.com.mul(mass));
+        warnings.extend(d.warnings.iter().map(|w| format!("Part '{name}': {w}")));
 
         part_summaries.push(PartSummary {
             name: name.clone(),
             material: mat.clone(),
             volume_mm3: d.volume_mm3,
             volume_cm3: d.volume_cm3,
-            mass_g: round2(mass),
+            mass_g: sig7(mass),
             center_of_mass_mm: d.center_of_mass_mm,
             bbox_min_mm: d.bbox_min_mm,
             bbox_max_mm: d.bbox_max_mm,
@@ -232,52 +349,56 @@ pub fn analyze_assembly(parts_spec: &[PartSpec], resolution: usize) -> Result<As
         Vec3::default()
     };
 
-    // Support footprint XZ: bounding box of all vertices touching the bottom support plane
-    let support_tol = global_min_y + (max_voxel * 1.6).max(0.5);
-    let mut fx_min = f64::INFINITY;
-    let mut fx_max = f64::NEG_INFINITY;
-    let mut fz_min = f64::INFINITY;
-    let mut fz_max = f64::NEG_INFINITY;
-    for (_, _, _, mesh) in &compiled_parts {
-        for tri in &mesh.triangles {
-            for &v in &[tri.v0, tri.v1, tri.v2] {
-                if v.y <= support_tol {
-                    fx_min = fx_min.min(v.x);
-                    fx_max = fx_max.max(v.x);
-                    fz_min = fz_min.min(v.z);
-                    fz_max = fz_max.max(v.z);
-                }
-            }
+    // Each part turns about its own center plus its mass times the distance squared.
+    let mut inertia = [0.0_f64; 3];
+    for (_, mat, _, mesh) in &compiled_parts {
+        let m = mesh.mass_props;
+        let kg = m.volume * 1e-6 * mat.density_g_cm3;
+        let r = m.com.sub(weighted_com).mul(1e-3);
+        let far = [r.y * r.y + r.z * r.z, r.x * r.x + r.z * r.z, r.x * r.x + r.y * r.y];
+        for i in 0..3 {
+            inertia[i] += m.inertia[i] + kg * far[i];
         }
     }
-    let tipping_stable = fx_min.is_finite()
-        && weighted_com.x >= fx_min
-        && weighted_com.x <= fx_max
-        && weighted_com.z >= fz_min
-        && weighted_com.z <= fz_max;
 
-    // Pairwise collision / clearance checks
-    let mut interactions = Vec::new();
-    for i in 0..compiled_parts.len() {
-        for j in (i + 1)..compiled_parts.len() {
-            let (ref na, _, ref ca, ref ma) = compiled_parts[i];
-            let (ref nb, _, ref cb, ref mb) = compiled_parts[j];
-            interactions.push(analyze_pair(na, ca, ma, nb, cb, mb));
-        }
+    let (hull, ground) = footprint(&compiled_parts);
+    let span = |i: usize| hull.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, p| (a.0.min(p[i]), a.1.max(p[i])));
+    let (fx, fz) = (span(0), span(1));
+    let lean = margin(&hull, [weighted_com.x, weighted_com.z]) / (weighted_com.y - ground).max(1e-6);
+    let tipping_stable = lean >= 1f64.to_radians().tan();
+
+    // Pairwise collision / clearance checks: every part is measured against every other
+    let load = |f: fn(&BuiltPart) -> f64| compiled_parts.iter().map(f).sum::<f64>();
+    let work = load(|p| p.3.triangles.len() as f64) * load(|p| p.2.cost());
+    if work > MAX_MESH_WORK {
+        return Err("The assembly is too heavy to measure every part against the others. Use fewer copies, fewer parts or a lower resolution.".into());
     }
+    let n = compiled_parts.len();
+    let pairs: Vec<(usize, usize)> = (0..n).flat_map(|i| (i + 1..n).map(move |j| (i, j))).collect();
+    let interactions: Vec<PairInteraction> = pairs
+        .par_iter()
+        .map(|&(i, j)| {
+            let ((na, _, ca, ma), (nb, _, cb, mb)) = (&compiled_parts[i], &compiled_parts[j]);
+            analyze_pair(na, ca, ma, nb, cb, mb)
+        })
+        .collect();
     let any_collision = interactions.iter().any(|p| p.status == "COLLISION");
+
+    if any_collision {
+        warnings.push("Some parts overlap: total mass, volume and inertia count the shared space twice.".into());
+    }
 
     // Canonical SI quantities ready for CGRM-Sci exact physics/chemistry handoff
     let mut sci_handoff = BTreeMap::new();
-    sci_handoff.insert("total_mass".into(), SciQuantity { value: (total_mass_g * 1e-3 * 1e6).round() / 1e6, unit: "kg".into() });
-    sci_handoff.insert("total_volume".into(), SciQuantity { value: (total_vol_cm3 * 1e-6 * 1e9).round() / 1e9, unit: "m^3".into() });
+    sci_handoff.insert("total_mass".into(), SciQuantity { value: sig7(total_mass_g * 1e-3), unit: "kg".into() });
+    sci_handoff.insert("total_volume".into(), SciQuantity { value: sig7(total_vol_cm3 * 1e-6), unit: "m^3".into() });
     if total_vol_cm3 > 1e-9 {
         let eff_rho_kg_m3 = (total_mass_g / total_vol_cm3) * 1000.0;
         sci_handoff.insert("effective_density".into(), SciQuantity { value: round2(eff_rho_kg_m3), unit: "kg/m^3".into() });
     }
     for (idx, p) in part_summaries.iter().enumerate() {
         let key = format!("part{}_mass", idx + 1);
-        sci_handoff.insert(key, SciQuantity { value: (p.mass_g * 1e-3 * 1e6).round() / 1e6, unit: "kg".into() });
+        sci_handoff.insert(key, SciQuantity { value: sig7(p.mass_g * 1e-3), unit: "kg".into() });
         if p.material.yield_strength_mpa > 0.0 {
             sci_handoff.insert(
                 format!("part{}_yield_strength", idx + 1),
@@ -288,16 +409,14 @@ pub fn analyze_assembly(parts_spec: &[PartSpec], resolution: usize) -> Result<As
 
     Ok(AssemblyReport {
         part_count: part_summaries.len(),
-        total_volume_cm3: round3(total_vol_cm3),
-        total_mass_g: round2(total_mass_g),
+        total_volume_cm3: sig7(total_vol_cm3),
+        total_mass_g: sig7(total_mass_g),
         weighted_center_of_mass_mm: [round2(weighted_com.x), round2(weighted_com.y), round2(weighted_com.z)],
-        support_footprint_xz_mm: if fx_min.is_finite() {
-            [round2(fx_min), round2(fx_max), round2(fz_min), round2(fz_max)]
-        } else {
-            [0.0; 4]
-        },
+        inertia_diagonal_kg_m2: inertia.map(sig7),
+        support_footprint_xz_mm: if hull.is_empty() { [0.0; 4] } else { [round2(fx.0), round2(fx.1), round2(fz.0), round2(fz.1)] },
         tipping_stable,
         any_collision,
+        warnings,
         parts: part_summaries,
         interactions,
         sci_handoff,

@@ -68,6 +68,7 @@ impl Vec3 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PartSpec {
     pub name: String,
     #[serde(default)]
@@ -78,10 +79,11 @@ pub struct PartSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Scene3DSpec {
     #[serde(default = "def_title")]
     pub title: String,
-    /// Optional explicit mesh resolution (voxels along longest axis, 24..144, default 76)
+    /// Optional explicit mesh resolution (voxels along longest axis, 20..256, default 76)
     #[serde(default = "def_res")]
     pub resolution: usize,
     /// Optional named engineering material (e.g. "aluminum_6061", "steel_304", "pla", "copper")
@@ -103,6 +105,7 @@ fn def_res() -> usize { 76 }
 fn def_density() -> f64 { 1.24 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeSpec {
     /// Primitives: "box" | "sphere" | "cylinder" | "cone" | "torus" | "capsule" | "hex_prism" | "strut"
     /// Operations: "union" | "subtract" | "intersect" | "polar_array" | "linear_array" | "mirror" | "shell"
@@ -186,7 +189,7 @@ enum NodeKind {
     Union { smooth_k: f64, children: Vec<CompiledNode> },
     Subtract { smooth_k: f64, children: Vec<CompiledNode> },
     Intersect { smooth_k: f64, children: Vec<CompiledNode> },
-    PolarArray { count: usize, radius: f64, axis: u8, cos_sin: Vec<(f64, f64)>, child: Box<CompiledNode> },
+    PolarArray { radius: f64, axis: u8, cos_sin: Vec<(f64, f64)>, child: Box<CompiledNode> },
     LinearArray { offsets: Vec<Vec3>, child: Box<CompiledNode> },
     Mirror { axis: u8, child: Box<CompiledNode> },
     Shell { thickness: f64, child: Box<CompiledNode> },
@@ -194,7 +197,7 @@ enum NodeKind {
 
 pub fn parse_hex_color(hex: &str) -> Option<[f64; 3]> {
     let s = hex.trim().trim_start_matches('#');
-    if s.len() != 6 {
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&s[0..2], 16).ok()? as f64 / 255.0;
@@ -269,11 +272,83 @@ fn transform_aabb(bmin: Vec3, bmax: Vec3, scale: f64, rot_inv: &[[f64; 3]; 3], h
     (out_min, out_max)
 }
 
-fn parse_axis(s: Option<&str>) -> u8 {
+fn parse_axis(s: Option<&str>) -> Result<u8, String> {
     match s.unwrap_or("y").to_ascii_lowercase().as_str() {
-        "x" => 0,
-        "z" => 2,
-        _ => 1,
+        "x" => Ok(0),
+        "y" => Ok(1),
+        "z" => Ok(2),
+        other => Err(format!("axis '{other}' is not valid. Use \"x\", \"y\" or \"z\".")),
+    }
+}
+
+/// Largest size or position accepted, in mm. Past it, rounding would show in the result.
+const MAX_MM: f64 = 100_000.0;
+const MAX_COPIES: usize = 64;
+
+/// A size the request must give: a missing one used to become a default measure that
+/// nobody had asked for.
+fn dim(op: &str, name: &str, v: Option<f64>) -> Result<f64, String> {
+    let v = v.ok_or_else(|| format!("'{op}' needs {name} (mm)."))?;
+    if v.is_finite() && v > 0.0 && v <= MAX_MM {
+        Ok(v)
+    } else {
+        Err(format!("'{op}': {name} is {v:?}. It must be over 0 and up to {MAX_MM} mm."))
+    }
+}
+
+fn place(op: &str, name: &str, v: [f64; 3]) -> Result<Vec3, String> {
+    match v.iter().find(|c| !c.is_finite() || c.abs() > MAX_MM) {
+        Some(bad) => Err(format!("'{op}': {name} has {bad:?}. It must be between -{MAX_MM} and {MAX_MM}.")),
+        None => Ok(Vec3::new(v[0], v[1], v[2])),
+    }
+}
+
+fn rounding(op: &str, v: Option<f64>, smallest_half: f64) -> Result<f64, String> {
+    let v = v.unwrap_or(0.0);
+    if (0.0..=smallest_half).contains(&v) {
+        Ok(v)
+    } else {
+        Err(format!("'{op}': round is {v:?}. It must be between 0 and {smallest_half} (half of the smallest side)."))
+    }
+}
+
+fn blend(op: &str, v: f64) -> Result<f64, String> {
+    if (0.0..=40.0).contains(&v) { Ok(v) } else { Err(format!("'{op}': smooth_k is {v:?}. It must be between 0 and 40 mm.")) }
+}
+
+fn copies(op: &str, v: Option<usize>) -> Result<usize, String> {
+    match v {
+        Some(n) if (1..=MAX_COPIES).contains(&n) => Ok(n),
+        Some(n) => Err(format!("'{op}': count is {n}. It must be between 1 and {MAX_COPIES}. For more copies, put one array inside another.")),
+        None => Err(format!("'{op}' needs count (how many copies).")),
+    }
+}
+
+/// A measure that the shape does not use is an error: ignoring it would build something
+/// other than what was asked.
+fn only_uses(spec: &NodeSpec, op: &str, uses: &[&str]) -> Result<(), String> {
+    let given = [
+        ("size", spec.size.is_some()),
+        ("radius", spec.radius.is_some()),
+        ("radius_bottom", spec.radius_bottom.is_some()),
+        ("radius_top", spec.radius_top.is_some()),
+        ("major_radius", spec.major_radius.is_some()),
+        ("minor_radius", spec.minor_radius.is_some()),
+        ("height", spec.height.is_some()),
+        ("round", spec.round.is_some()),
+        ("from", spec.from.is_some()),
+        ("to", spec.to.is_some()),
+        ("smooth_k", spec.smooth_k != 0.0),
+        ("count", spec.count.is_some()),
+        ("array_radius", spec.array_radius.is_some()),
+        ("step", spec.step.is_some()),
+        ("axis", spec.axis.is_some()),
+        ("thickness", spec.thickness.is_some()),
+        ("children", !spec.children.is_empty()),
+    ];
+    match given.iter().find(|(name, there)| *there && !uses.contains(name)) {
+        Some((name, _)) => Err(format!("'{op}' does not use {name}. It uses: {}.", uses.join(", "))),
+        None => Ok(()),
     }
 }
 
@@ -281,20 +356,26 @@ pub fn compile_node(spec: &NodeSpec, depth: usize) -> Result<CompiledNode, Strin
     if depth > 24 {
         return Err("Scene nesting depth limit (24) exceeded.".into());
     }
-    let scale = if spec.scale.is_finite() && spec.scale > 1e-4 {
-        spec.scale.clamp(0.01, 100.0)
-    } else {
-        1.0
-    };
-    let translate = Vec3::new(spec.translate[0], spec.translate[1], spec.translate[2]);
+    let op = spec.op.to_ascii_lowercase();
+    let op = op.as_str();
+    let scale = spec.scale;
+    if !(0.01..=100.0).contains(&scale) {
+        return Err(format!("'{op}': scale is {scale:?}. It must be between 0.01 and 100."));
+    }
+    let translate = place(op, "translate", spec.translate)?;
+    place(op, "rotate_deg", spec.rotate_deg)?;
     let (rot_inv, has_rot) = euler_inv_matrix(spec.rotate_deg);
-    let color = spec.color.as_deref().and_then(parse_hex_color);
+    let color = match spec.color.as_deref() {
+        Some(c) => Some(parse_hex_color(c).ok_or_else(|| format!("'{op}': color '{c}' is not valid. Write it as \"#RRGGBB\"."))?),
+        None => None,
+    };
 
-    let (kind, local_min, local_max) = match spec.op.to_ascii_lowercase().as_str() {
+    let (kind, local_min, local_max) = match op {
         "box" | "cube" => {
-            let sz = spec.size.unwrap_or([20.0, 20.0, 20.0]);
-            let half = Vec3::new((sz[0] * 0.5).max(0.1), (sz[1] * 0.5).max(0.1), (sz[2] * 0.5).max(0.1));
-            let round = spec.round.unwrap_or(0.0).clamp(0.0, half.x.min(half.y).min(half.z) * 0.45);
+            only_uses(spec, op, &["size", "round"])?;
+            let side = |i: usize| dim(op, "size: [x, y, z]", spec.size.map(|s| s[i]));
+            let half = Vec3::new(side(0)? * 0.5, side(1)? * 0.5, side(2)? * 0.5);
+            let round = rounding(op, spec.round, half.x.min(half.y).min(half.z))?;
             (
                 NodeKind::Box { half, round },
                 Vec3::new(-half.x, -half.y, -half.z),
@@ -302,13 +383,15 @@ pub fn compile_node(spec: &NodeSpec, depth: usize) -> Result<CompiledNode, Strin
             )
         }
         "sphere" => {
-            let r = spec.radius.unwrap_or(15.0).max(0.1);
+            only_uses(spec, op, &["radius"])?;
+            let r = dim(op, "radius", spec.radius)?;
             (NodeKind::Sphere { r }, Vec3::new(-r, -r, -r), Vec3::new(r, r, r))
         }
         "cylinder" | "cyl" => {
-            let r = spec.radius.unwrap_or(10.0).max(0.1);
-            let half_h = (spec.height.unwrap_or(20.0) * 0.5).max(0.1);
-            let round = spec.round.unwrap_or(0.0).clamp(0.0, r.min(half_h) * 0.45);
+            only_uses(spec, op, &["radius", "height", "round"])?;
+            let r = dim(op, "radius", spec.radius)?;
+            let half_h = dim(op, "height", spec.height)? * 0.5;
+            let round = rounding(op, spec.round, r.min(half_h))?;
             (
                 NodeKind::Cylinder { r, half_h, round },
                 Vec3::new(-r, -half_h, -r),
@@ -316,10 +399,16 @@ pub fn compile_node(spec: &NodeSpec, depth: usize) -> Result<CompiledNode, Strin
             )
         }
         "cone" | "frustum" => {
-            let r1 = spec.radius_bottom.or(spec.radius).unwrap_or(12.0).max(0.05);
-            let r2 = spec.radius_top.unwrap_or(0.0).max(0.0);
-            let half_h = (spec.height.unwrap_or(24.0) * 0.5).max(0.1);
+            only_uses(spec, op, &["radius_bottom", "radius_top", "radius", "height"])?;
+            // Either end can be a point (0), not both.
+            let end = |name: &str, v: f64| if v == 0.0 { Ok(0.0) } else { dim(op, name, Some(v)) };
+            let r1 = end("radius_bottom", spec.radius_bottom.or(spec.radius).ok_or("'cone' needs radius_bottom (mm).")?)?;
+            let r2 = end("radius_top", spec.radius_top.unwrap_or(0.0))?;
+            let half_h = dim(op, "height", spec.height)? * 0.5;
             let rmax = r1.max(r2);
+            if rmax == 0.0 {
+                return Err("'cone': radius_bottom and radius_top are both 0.".into());
+            }
             (
                 NodeKind::Cone { r1, r2, half_h },
                 Vec3::new(-rmax, -half_h, -rmax),
@@ -327,8 +416,9 @@ pub fn compile_node(spec: &NodeSpec, depth: usize) -> Result<CompiledNode, Strin
             )
         }
         "torus" => {
-            let major = spec.major_radius.or(spec.radius).unwrap_or(18.0).max(0.2);
-            let minor = spec.minor_radius.unwrap_or(4.5).max(0.1);
+            only_uses(spec, op, &["major_radius", "radius", "minor_radius"])?;
+            let major = dim(op, "major_radius", spec.major_radius.or(spec.radius))?;
+            let minor = dim(op, "minor_radius", spec.minor_radius)?;
             let ext = major + minor;
             (
                 NodeKind::Torus { major, minor },
@@ -337,8 +427,9 @@ pub fn compile_node(spec: &NodeSpec, depth: usize) -> Result<CompiledNode, Strin
             )
         }
         "capsule" => {
-            let r = spec.radius.unwrap_or(5.0).max(0.1);
-            let half_h = (spec.height.unwrap_or(20.0) * 0.5).max(0.05);
+            only_uses(spec, op, &["radius", "height"])?;
+            let r = dim(op, "radius", spec.radius)?;
+            let half_h = dim(op, "height", spec.height)? * 0.5;
             let hy = half_h + r;
             (
                 NodeKind::Capsule { r, half_h },
@@ -347,8 +438,9 @@ pub fn compile_node(spec: &NodeSpec, depth: usize) -> Result<CompiledNode, Strin
             )
         }
         "hex_prism" | "hex" => {
-            let r = spec.radius.unwrap_or(12.0).max(0.1);
-            let half_h = (spec.height.unwrap_or(10.0) * 0.5).max(0.1);
+            only_uses(spec, op, &["radius", "height"])?;
+            let r = dim(op, "radius", spec.radius)?;
+            let half_h = dim(op, "height", spec.height)? * 0.5;
             let ext = r * 1.16;
             (
                 NodeKind::HexPrism { r, half_h },
@@ -357,11 +449,10 @@ pub fn compile_node(spec: &NodeSpec, depth: usize) -> Result<CompiledNode, Strin
             )
         }
         "strut" | "segment" | "bond" => {
-            let a_arr = spec.from.unwrap_or([0.0, 0.0, 0.0]);
-            let b_arr = spec.to.unwrap_or([0.0, 15.0, 0.0]);
-            let a = Vec3::new(a_arr[0], a_arr[1], a_arr[2]);
-            let b = Vec3::new(b_arr[0], b_arr[1], b_arr[2]);
-            let r = spec.radius.unwrap_or(2.0).max(0.1);
+            only_uses(spec, op, &["from", "to", "radius"])?;
+            let a = place(op, "from", spec.from.ok_or("'strut' needs from: [x, y, z].")?)?;
+            let b = place(op, "to", spec.to.ok_or("'strut' needs to: [x, y, z].")?)?;
+            let r = dim(op, "radius", spec.radius)?;
             let pad = Vec3::new(r, r, r);
             (
                 NodeKind::Strut { a, b, r },
@@ -370,6 +461,7 @@ pub fn compile_node(spec: &NodeSpec, depth: usize) -> Result<CompiledNode, Strin
             )
         }
         "union" => {
+            only_uses(spec, op, &["children", "smooth_k"])?;
             if spec.children.is_empty() {
                 return Err("'union' requires at least 1 child.".into());
             }
@@ -384,11 +476,12 @@ pub fn compile_node(spec: &NodeSpec, depth: usize) -> Result<CompiledNode, Strin
                 bmin = bmin.min_comp(c.bounds_min);
                 bmax = bmax.max_comp(c.bounds_max);
             }
-            let k = spec.smooth_k.clamp(0.0, 40.0);
+            let k = blend(op, spec.smooth_k)?;
             let pad = Vec3::new(k * 0.5, k * 0.5, k * 0.5);
             (NodeKind::Union { smooth_k: k, children }, bmin.sub(pad), bmax.add(pad))
         }
         "subtract" | "diff" | "difference" => {
+            only_uses(spec, op, &["children", "smooth_k"])?;
             if spec.children.len() < 2 {
                 return Err("'subtract' requires at least 2 children (base minus cutters).".into());
             }
@@ -399,10 +492,11 @@ pub fn compile_node(spec: &NodeSpec, depth: usize) -> Result<CompiledNode, Strin
                 .collect::<Result<_, _>>()?;
             let bmin = children[0].bounds_min;
             let bmax = children[0].bounds_max;
-            let k = spec.smooth_k.clamp(0.0, 20.0);
+            let k = blend(op, spec.smooth_k)?;
             (NodeKind::Subtract { smooth_k: k, children }, bmin, bmax)
         }
         "intersect" | "intersection" => {
+            only_uses(spec, op, &["children", "smooth_k"])?;
             if spec.children.len() < 2 {
                 return Err("'intersect' requires at least 2 children.".into());
             }
@@ -422,45 +516,50 @@ pub fn compile_node(spec: &NodeSpec, depth: usize) -> Result<CompiledNode, Strin
                 bmin = children[0].bounds_min;
                 bmax = children[0].bounds_max;
             }
-            let k = spec.smooth_k.clamp(0.0, 20.0);
+            let k = blend(op, spec.smooth_k)?;
             (NodeKind::Intersect { smooth_k: k, children }, bmin, bmax)
         }
         "polar_array" => {
+            only_uses(spec, op, &["count", "array_radius", "radius", "axis", "children"])?;
             if spec.children.len() != 1 {
                 return Err("'polar_array' requires exactly 1 child.".into());
             }
             let child = compile_node(&spec.children[0], depth + 1)?;
-            let count = spec.count.unwrap_or(6).clamp(2, 64);
-            let radius = spec.array_radius.or(spec.radius).unwrap_or(0.0).max(0.0);
-            let axis = parse_axis(spec.axis.as_deref());
+            let count = copies(op, spec.count)?;
+            let radius = spec.array_radius.or(spec.radius).unwrap_or(0.0);
+            if !(0.0..=MAX_MM).contains(&radius) {
+                return Err(format!("'polar_array': array_radius is {radius:?}. It must be between 0 and {MAX_MM} mm."));
+            }
+            let axis = parse_axis(spec.axis.as_deref())?;
             let mut cos_sin = Vec::with_capacity(count);
             for k in 0..count {
                 let ang = std::f64::consts::TAU * (k as f64) / (count as f64);
                 cos_sin.push((ang.cos(), ang.sin()));
             }
-            let c_ext = child
-                .bounds_min
-                .x
-                .abs()
-                .max(child.bounds_max.x.abs())
-                .max(child.bounds_min.y.abs().max(child.bounds_max.y.abs()))
-                .max(child.bounds_min.z.abs().max(child.bounds_max.z.abs()));
-            let r_tot = radius + c_ext;
+            // Farthest corner of the copy from the axis, so a turned copy never leaves the box.
+            let far = |lo: f64, hi: f64| lo.abs().max(hi.abs());
+            let (lo, hi) = (child.bounds_min, child.bounds_max);
+            let (u, v) = match axis {
+                0 => (far(radius + lo.y, radius + hi.y), far(lo.z, hi.z)),
+                2 => (far(radius + lo.x, radius + hi.x), far(lo.y, hi.y)),
+                _ => (far(radius + lo.x, radius + hi.x), far(lo.z, hi.z)),
+            };
+            let r_tot = u.hypot(v);
             let (bmin, bmax) = match axis {
                 0 => (Vec3::new(child.bounds_min.x, -r_tot, -r_tot), Vec3::new(child.bounds_max.x, r_tot, r_tot)),
                 2 => (Vec3::new(-r_tot, -r_tot, child.bounds_min.z), Vec3::new(r_tot, r_tot, child.bounds_max.z)),
                 _ => (Vec3::new(-r_tot, child.bounds_min.y, -r_tot), Vec3::new(r_tot, child.bounds_max.y, r_tot)),
             };
-            (NodeKind::PolarArray { count, radius, axis, cos_sin, child: Box::new(child) }, bmin, bmax)
+            (NodeKind::PolarArray { radius, axis, cos_sin, child: Box::new(child) }, bmin, bmax)
         }
         "linear_array" => {
+            only_uses(spec, op, &["count", "step", "children"])?;
             if spec.children.len() != 1 {
                 return Err("'linear_array' requires exactly 1 child.".into());
             }
             let child = compile_node(&spec.children[0], depth + 1)?;
-            let count = spec.count.unwrap_or(3).clamp(2, 64);
-            let st = spec.step.unwrap_or([10.0, 0.0, 0.0]);
-            let step_v = Vec3::new(st[0], st[1], st[2]);
+            let count = copies(op, spec.count)?;
+            let step_v = place(op, "step", spec.step.ok_or("'linear_array' needs step: [x, y, z] (mm between copies).")?)?;
             let half_span = if spec.centered { (count as f64 - 1.0) * 0.5 } else { 0.0 };
             let mut offsets = Vec::with_capacity(count);
             let mut bmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
@@ -474,11 +573,12 @@ pub fn compile_node(spec: &NodeSpec, depth: usize) -> Result<CompiledNode, Strin
             (NodeKind::LinearArray { offsets, child: Box::new(child) }, bmin, bmax)
         }
         "mirror" => {
+            only_uses(spec, op, &["axis", "children"])?;
             if spec.children.len() != 1 {
                 return Err("'mirror' requires exactly 1 child.".into());
             }
             let child = compile_node(&spec.children[0], depth + 1)?;
-            let axis = parse_axis(spec.axis.as_deref());
+            let axis = parse_axis(spec.axis.as_deref())?;
             let mut bmin = child.bounds_min;
             let mut bmax = child.bounds_max;
             match axis {
@@ -489,17 +589,22 @@ pub fn compile_node(spec: &NodeSpec, depth: usize) -> Result<CompiledNode, Strin
             (NodeKind::Mirror { axis, child: Box::new(child) }, bmin, bmax)
         }
         "shell" => {
+            only_uses(spec, op, &["thickness", "children"])?;
             if spec.children.len() != 1 {
                 return Err("'shell' requires exactly 1 child.".into());
             }
             let child = compile_node(&spec.children[0], depth + 1)?;
-            let thickness = spec.thickness.unwrap_or(2.0).clamp(0.2, 25.0);
+            let thickness = dim(op, "thickness", spec.thickness)?;
             let pad = Vec3::new(thickness, thickness, thickness);
             let bmin = child.bounds_min.sub(pad);
             let bmax = child.bounds_max.add(pad);
             (NodeKind::Shell { thickness, child: Box::new(child) }, bmin, bmax)
         }
-        other => return Err(format!("Unknown 3D op '{other}'.")),
+        other => {
+            return Err(format!(
+                "Unknown 3D op '{other}'. Use one of: box, sphere, cylinder, cone, torus, capsule, hex_prism, strut, union, subtract, intersect, polar_array, linear_array, mirror, shell."
+            ))
+        }
     };
 
     let (bounds_min, bounds_max) = transform_aabb(local_min, local_max, scale, &rot_inv, has_rot, translate);
@@ -675,47 +780,32 @@ impl CompiledNode {
                 }
                 (d, c)
             }
-            NodeKind::PolarArray { count, radius, axis, cos_sin, child } => {
+            NodeKind::PolarArray { radius, axis, cos_sin, child } => {
                 let (u, v, w) = match axis {
                     0 => (p.y, p.z, p.x),
                     2 => (p.x, p.y, p.z),
                     _ => (p.x, p.z, p.y),
                 };
-                if *count <= 32 {
-                    // Exact multi-instance union: ZERO sector-boundary slicing even for off-axis translates!
-                    let mut best_d = f64::INFINITY;
-                    let mut best_c = col;
-                    for &(ca, sa) in cos_sin {
-                        // Inverse-rotate (u, v) by -angle_k, then shift by -radius along local U
-                        let ru = u * ca + v * sa - radius;
-                        let rv = -u * sa + v * ca;
-                        let q = match axis {
-                            0 => Vec3::new(w, ru, rv),
-                            2 => Vec3::new(ru, rv, w),
-                            _ => Vec3::new(ru, w, rv),
-                        };
-                        let (d2, c2) = child.eval(q, col);
-                        if d2 < best_d {
-                            best_d = d2;
-                            best_c = c2;
-                        }
-                    }
-                    (best_d, best_c)
-                } else {
-                    let sector = std::f64::consts::TAU / *count as f64;
-                    let ang = v.atan2(u);
-                    let idx = (ang / sector).round();
-                    let a = ang - idx * sector;
-                    let r_pol = u.hypot(v);
-                    let ru = r_pol * a.cos() - radius;
-                    let rv = r_pol * a.sin();
+                // Every copy is evaluated: folding space into one sector would cut off
+                // any piece that crosses into its neighbour's.
+                let mut best_d = f64::INFINITY;
+                let mut best_c = col;
+                for &(ca, sa) in cos_sin {
+                    // Inverse-rotate (u, v) by -angle_k, then shift by -radius along local U
+                    let ru = u * ca + v * sa - radius;
+                    let rv = -u * sa + v * ca;
                     let q = match axis {
                         0 => Vec3::new(w, ru, rv),
                         2 => Vec3::new(ru, rv, w),
                         _ => Vec3::new(ru, w, rv),
                     };
-                    child.eval(q, col)
+                    let (d2, c2) = child.eval(q, col);
+                    if d2 < best_d {
+                        best_d = d2;
+                        best_c = c2;
+                    }
                 }
+                (best_d, best_c)
             }
             NodeKind::LinearArray { offsets, child } => {
                 let mut best_d = f64::INFINITY;
@@ -730,12 +820,14 @@ impl CompiledNode {
                 (best_d, best_c)
             }
             NodeKind::Mirror { axis, child } => {
+                // The piece and its reflection, on whichever side it was placed.
                 let q = match axis {
-                    0 => Vec3::new(p.x.abs(), p.y, p.z),
-                    1 => Vec3::new(p.x, p.y.abs(), p.z),
-                    _ => Vec3::new(p.x, p.y, p.z.abs()),
+                    0 => Vec3::new(-p.x, p.y, p.z),
+                    1 => Vec3::new(p.x, -p.y, p.z),
+                    _ => Vec3::new(p.x, p.y, -p.z),
                 };
-                child.eval(q, col)
+                let (a, b) = (child.eval(p, col), child.eval(q, col));
+                if a.0 <= b.0 { a } else { b }
             }
             NodeKind::Shell { thickness, child } => {
                 let (d, c) = child.eval(p, col);
@@ -756,28 +848,42 @@ impl CompiledNode {
         self.eval(p, DEFAULT_COLOR)
     }
 
-    /// Return the minimum `shell` thickness (in mm) anywhere in the scene tree, if any.
-    pub fn min_shell_thickness(&self) -> Option<f64> {
-        let local = match &self.kind {
-            NodeKind::Shell { thickness, child } => {
-                let t = thickness * self.scale;
-                match child.min_shell_thickness() {
-                    Some(ct) => Some(t.min(ct * self.scale)),
-                    None => Some(t),
-                }
-            }
-            NodeKind::Union { children, .. }
-            | NodeKind::Subtract { children, .. }
-            | NodeKind::Intersect { children, .. } => children
-                .iter()
-                .filter_map(|c| c.min_shell_thickness().map(|v| v * self.scale))
-                .reduce(f64::min),
-            NodeKind::PolarArray { child, .. }
-            | NodeKind::LinearArray { child, .. }
-            | NodeKind::Mirror { child, .. } => child.min_shell_thickness().map(|v| v * self.scale),
-            _ => None,
+    /// The smallest measure of any piece (mm, scales included) and what it belongs to.
+    pub fn thinnest(&self) -> (f64, &'static str) {
+        let of = |list: &[CompiledNode]| {
+            list.iter().map(CompiledNode::thinnest).fold((f64::INFINITY, ""), |a, b| if b.0 < a.0 { b } else { a })
         };
-        local
+        let (d, name) = match &self.kind {
+            NodeKind::Box { half, .. } => (2.0 * half.x.min(half.y).min(half.z), "box"),
+            NodeKind::Sphere { r } => (2.0 * r, "sphere"),
+            NodeKind::Cylinder { r, half_h, .. } => (2.0 * r.min(*half_h), "cylinder"),
+            NodeKind::Cone { r1, r2, half_h } => (2.0 * r1.max(*r2).min(*half_h), "cone"),
+            NodeKind::Torus { minor, .. } => (2.0 * minor, "torus"),
+            NodeKind::Capsule { r, .. } => (2.0 * r, "capsule"),
+            NodeKind::HexPrism { r, half_h } => (2.0 * r.min(*half_h), "hex_prism"),
+            NodeKind::Strut { r, .. } => (2.0 * r, "strut"),
+            NodeKind::Union { children, .. } | NodeKind::Subtract { children, .. } | NodeKind::Intersect { children, .. } => of(children),
+            NodeKind::PolarArray { child, .. } | NodeKind::LinearArray { child, .. } | NodeKind::Mirror { child, .. } => child.thinnest(),
+            NodeKind::Shell { thickness, child } => {
+                let inner = child.thinnest();
+                if *thickness <= inner.0 { (*thickness, "shell") } else { inner }
+            }
+        };
+        (d * self.scale, name)
+    }
+
+    /// Shapes evaluated for each point of space, copies included.
+    pub fn cost(&self) -> f64 {
+        1.0 + match &self.kind {
+            NodeKind::Union { children, .. } | NodeKind::Subtract { children, .. } | NodeKind::Intersect { children, .. } => {
+                children.iter().map(CompiledNode::cost).sum()
+            }
+            NodeKind::PolarArray { cos_sin, child, .. } => cos_sin.len() as f64 * child.cost(),
+            NodeKind::LinearArray { offsets, child } => offsets.len() as f64 * child.cost(),
+            NodeKind::Mirror { child, .. } => 2.0 * child.cost(),
+            NodeKind::Shell { child, .. } => child.cost(),
+            _ => 0.0,
+        }
     }
 }
 

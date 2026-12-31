@@ -14,10 +14,19 @@ Use `cgrm-3d` to turn compact CSG JSON trees (`~150-400` tokens) into watertight
 - `cone`: `radius_bottom`, `radius_top`, `height`
 - `torus`: `major_radius`, `minor_radius`
 - `capsule`: `radius`, `height`
-- `hex_prism`: `radius`, `height`
+- `hex_prism`: `radius` (center to flat side), `height`
+- `strut`: `from: [x, y, z]`, `to: [x, y, z]`, `radius`
 
 ## Boolean & Parametric Operations
 - `union`, `subtract`, `intersect` (all support optional `smooth_k` fillet radius in mm)
 - `polar_array` (`count`, `array_radius`, `axis`)
-- `mirror` (`axis`)
+- `linear_array` (`count`, `step: [dx, dy, dz]`, `centered`)
+- `mirror` (`axis`): keeps the child and adds its reflection
 - `shell` (`thickness`)
+
+## Request
+`{"title": "...", "material": "aluminum_6061", "resolution": 80, "root": {"op": "box", "size": [40, 20, 10]}}`, sent with `cgrm-3d build --stdin`. Use `parts: [{"name", "material", "root"}]` in place of `root` for an assembly. `cgrm-3d spec` prints the whole format.
+
+- Every measure a shape lists is required, and a misspelt or extra field is an error. The error says how to fix the request.
+- Read `warnings` before using the numbers. A request refused for thin details says which `resolution` it needs (up to 256).
+- Between parts, `TOUCHING` means within 0.01 mm. `min_signed_gap_mm` is the gap, or minus the overlap.

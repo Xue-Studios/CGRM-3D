@@ -1,5 +1,5 @@
 //! CGRM-3D: Deterministic pure-Rust float64 parametric CSG/SDF CAD engine,
-//! guaranteed-watertight Binary STL / GLB / OBJ mesher, multi-material assembly
+//! watertight Binary STL / GLB / OBJ mesher, multi-material assembly
 //! collision/clearance/physics analyzer, and multi-view studio raymarcher.
 
 pub mod assembly;
@@ -11,7 +11,7 @@ pub mod scene;
 use std::time::Instant;
 
 pub use assembly::{analyze_assembly, AssemblyReport, PairInteraction, PartSummary};
-pub use materials::{lookup_material, MaterialProps};
+pub use materials::{lookup_material, resolve_material, MaterialProps, MATERIALS};
 pub use mesh::{extract_mesh, ExtractedMesh, GeometryDiagnostics};
 pub use render::render_studio_sheet_png;
 pub use scene::{compile_node, CompiledNode, NodeSpec, PartSpec, Scene3DSpec};
@@ -22,14 +22,31 @@ pub struct BuiltModel {
     pub studio_png: Option<Vec<u8>>,
 }
 
+/// Shapes, copies included, that the picture can hold.
+const MAX_SHEET_SHAPES: f64 = 400.0;
+
 /// Compile a `Scene3DSpec` (single-part `root` OR multi-part `parts` assembly)
 /// into a watertight STL/GLB/OBJ mesh, exact physical diagnostics, collision/clearance audit, and optional 4-view PNG.
 pub fn build_scene(spec: &Scene3DSpec, render_png: bool) -> Result<BuiltModel, String> {
+    // The density of the scene, when it is not the default one.
+    let density = Some(spec.density_g_cm3).filter(|d| *d != 1.24);
+    let no_material = "No material was given: the mass is for a density of 1.24 g/cm3 (PLA).";
+    let mut guessed = false;
     let (effective_root, assembly_opt, mat_name, eff_density) = if !spec.parts.is_empty() {
-        let asm = analyze_assembly(&spec.parts, spec.resolution)?;
-        let mut children = Vec::with_capacity(spec.parts.len());
-        for ps in &spec.parts {
-            let mat = lookup_material(ps.material.as_deref(), ps.density_g_cm3.unwrap_or(spec.density_g_cm3));
+        if spec.root.is_some() {
+            return Err("Give either 'root' (one part) or 'parts' (an assembly), not both.".into());
+        }
+        // A part with no material of its own takes the one of the scene.
+        let mut parts = spec.parts.clone();
+        for ps in parts.iter_mut().filter(|p| p.material.is_none() && p.density_g_cm3.is_none()) {
+            ps.material = spec.material.clone();
+            ps.density_g_cm3 = density;
+            guessed |= ps.material.is_none() && density.is_none();
+        }
+        let asm = analyze_assembly(&parts, spec.resolution)?;
+        let mut children = Vec::with_capacity(parts.len());
+        for ps in &parts {
+            let mat = resolve_material(ps.material.as_deref(), ps.density_g_cm3)?;
             let mut ch = ps.root.clone();
             if ch.color.is_none() {
                 ch.color = Some(mat.default_color);
@@ -45,7 +62,8 @@ pub fn build_scene(spec: &Scene3DSpec, render_png: bool) -> Result<BuiltModel, S
         };
         (union_root, Some(asm), "multi_material_assembly".to_string(), avg_rho)
     } else if let Some(ref r) = spec.root {
-        let mat = lookup_material(spec.material.as_deref(), spec.density_g_cm3);
+        let mat = resolve_material(spec.material.as_deref(), density)?;
+        guessed = spec.material.is_none() && density.is_none();
         (r.clone(), None, mat.name, mat.density_g_cm3)
     } else {
         return Err("Scene3DSpec must define either 'root' (single part) or non-empty 'parts' (assembly).".into());
@@ -58,10 +76,25 @@ pub fn build_scene(spec: &Scene3DSpec, render_png: bool) -> Result<BuiltModel, S
         // Override global mass & weighted COM with exact multi-material values
         mesh.diagnostics.estimated_mass_g = asm.total_mass_g;
         mesh.diagnostics.center_of_mass_mm = asm.weighted_center_of_mass_mm;
+        mesh.diagnostics.inertia_diagonal_kg_m2 = asm.inertia_diagonal_kg_m2;
+        mesh.diagnostics.warnings.extend(asm.warnings.iter().cloned());
         mesh.diagnostics.assembly = Some(asm);
     }
 
-    let studio_png = if render_png {
+    if guessed {
+        mesh.diagnostics.warnings.push(no_material.into());
+    }
+
+    // Each pixel of the sheet walks through the scene, so it costs far more than the mesh.
+    let too_heavy = compiled.cost() > MAX_SHEET_SHAPES;
+    if render_png && too_heavy {
+        mesh.diagnostics.warnings.push(format!(
+            "The picture was not drawn: the scene has {:.0} shapes, copies included, and the limit is {MAX_SHEET_SHAPES}. The model and its numbers are complete.",
+            compiled.cost()
+        ));
+    }
+
+    let studio_png = if render_png && !too_heavy {
         let t0 = Instant::now();
         let png = render_studio_sheet_png(&compiled, &mesh.diagnostics)?;
         mesh.diagnostics.render_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
@@ -76,9 +109,10 @@ pub fn build_scene(spec: &Scene3DSpec, render_png: bool) -> Result<BuiltModel, S
 /// `CGRM-3D` v0.2 parametric CAD, molecular models, and multi-material collision-checked assemblies.
 pub const LLM_3D_SYSTEM_PROMPT: &str = r##"You translate the USER'S EXACT 3D engineering or scientific request into ONE valid JSON object for CGRM-3D v0.2 (units: millimeters, Y-up).
 NEVER copy placeholder values; ALWAYS use the user's exact dimensions, counts, materials, and positions. Output ONLY valid JSON.
+Give every measure a shape lists: a missing, misspelt or extra field is an error. resolution (20..256, default 76) must leave several cells across the thinnest wall.
 
 Schema A — Single solid part:
-{"title":"<SHORT_TITLE>","resolution":80,"material":"<pla|aluminum_6061|steel_304|titanium_ti64|copper|brass|carbon_fiber|oak_wood|water>","root":{ ... }}
+{"title":"<SHORT_TITLE>","resolution":80,"material":"<pla|petg|abs|aluminum_6061|steel_304|titanium_ti64|copper|brass|carbon_fiber|oak_wood|glass|water|silicon>","root":{ ... }}
 
 Schema B — Multi-part assembly (computes per-part mass, COLLISION/CLEARANCE gaps, weighted COM, tipping stability & CGRM-Sci SI handoff):
 {"title":"<SHORT_TITLE>","resolution":76,"parts":[{"name":"<PART_1>","material":"aluminum_6061","root":{...}},{"name":"<PART_2>","material":"steel_304","root":{...}}]}
@@ -97,9 +131,9 @@ Operations:
 - "union": children:[...], smooth_k?
 - "subtract": children:[base, cutter1, ...], smooth_k? (cutters should extend slightly beyond walls for clean through-holes)
 - "intersect": children:[a, b, ...], smooth_k?
-- "polar_array": count (2..64), array_radius, axis:"x"|"y"|"z", children:[child] (exact multi-instance up to 32, zero sector slicing!)
-- "linear_array": count (2..64), step:[dx,dy,dz], centered:true|false, children:[child] (ideal for heatsink fins, grids, bolt rows!)
-- "mirror": axis:"x"|"y"|"z", children:[child]
+- "polar_array": count (1..64), array_radius, axis:"x"|"y"|"z", children:[child] (every copy is whole, also off-axis)
+- "linear_array": count (1..64), step:[dx,dy,dz], centered:true|false, children:[child] (ideal for heatsink fins, grids, bolt rows!)
+- "mirror": axis:"x"|"y"|"z", children:[child] (keeps the child and adds its reflection)
 - "shell": thickness, children:[child]"##;
 
 pub fn list_presets() -> &'static [&'static str] {

@@ -1,0 +1,181 @@
+//! Requests that used to build something else, lose volume or never end, without a word.
+//! They go in as JSON because that is what a language model sends.
+
+use cgrm_3d::{build_scene, GeometryDiagnostics, PairInteraction, Scene3DSpec};
+use std::f64::consts::PI;
+
+fn ask(json: &str) -> Result<GeometryDiagnostics, String> {
+    let spec: Scene3DSpec = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    build_scene(&spec, false).map(|m| m.mesh.diagnostics)
+}
+
+fn root(node: &str) -> GeometryDiagnostics {
+    ask(&format!(r#"{{"material":"pla","root":{node}}}"#)).unwrap_or_else(|e| panic!("{node}\n{e}"))
+}
+
+fn rejects(node: &str, word: &str) {
+    let e = ask(&format!(r#"{{"root":{node}}}"#)).map(|d| d.volume_mm3).expect_err(node);
+    assert!(e.contains(word), "{node}\nerror was: {e}");
+}
+
+fn near(got: f64, want: f64, rel: f64) {
+    assert!((got / want - 1.0).abs() < rel, "got {got}, expected {want}");
+}
+
+fn pair(a: &str, b: &str) -> PairInteraction {
+    let d = ask(&format!(r#"{{"parts":[{{"name":"a","material":"pla","root":{a}}},{{"name":"b","material":"pla","root":{b}}}]}}"#)).unwrap();
+    d.assembly.unwrap().interactions[0].clone()
+}
+
+#[test]
+fn a_piece_too_thin_for_the_grid_is_not_measured() {
+    rejects(r#"{"op":"box","size":[100,1,100]}"#, "resolution");
+    rejects(r#"{"op":"cylinder","radius":1,"height":100}"#, "resolution");
+    let hole = r#"{"op":"subtract","children":[{"op":"box","size":[200,20,200]},{"op":"cylinder","radius":1,"height":30}]}"#;
+    rejects(hole, "vanish");
+    // With the resolution it asks for, it is right.
+    let plate = ask(r#"{"material":"pla","resolution":256,"root":{"op":"box","size":[100,1,100]}}"#).unwrap();
+    near(plate.volume_mm3, 10_000.0, 0.01);
+    let block = root(r#"{"op":"box","size":[40,20,10]}"#);
+    assert!(!block.thin_wall_warning && block.warnings.is_empty(), "{:?}", block.warnings);
+}
+
+#[test]
+fn a_thin_wall_left_by_a_cut_is_seen_too() {
+    let cup = |inner: f64| format!(r#"{{"op":"subtract","children":[{{"op":"cylinder","radius":30,"height":40}},{{"op":"cylinder","radius":{inner},"height":50}}]}}"#);
+    rejects(&cup(29.6), "thin");
+    near(root(&cup(24.0)).volume_mm3, PI * (900.0 - 576.0) * 40.0, 0.01);
+}
+
+#[test]
+fn mirror_keeps_the_piece_on_either_side() {
+    let one = 4.0 / 3.0 * PI * 512.0;
+    for x in [-20, 20] {
+        let d = root(&format!(r#"{{"op":"mirror","axis":"x","children":[{{"op":"sphere","radius":8,"translate":[{x},0,0]}}]}}"#));
+        near(d.volume_mm3, 2.0 * one, 0.015);
+        assert_eq!(d.connected_components, 2);
+    }
+}
+
+#[test]
+fn every_copy_of_a_polar_array_is_whole() {
+    for n in [8, 33, 64] {
+        let array = format!(r#"{{"op":"polar_array","count":{n},"array_radius":60,"children":[{{"op":"cylinder","radius":2.4,"height":6,"translate":[0,0,9]}}]}}"#);
+        let d = ask(&format!(r#"{{"material":"pla","resolution":200,"root":{array}}}"#)).unwrap();
+        near(d.volume_mm3, n as f64 * PI * 2.4 * 2.4 * 6.0, 0.05);
+        assert_eq!(d.connected_components, n);
+    }
+}
+
+#[test]
+fn a_size_that_is_missing_or_misspelt_is_an_error() {
+    rejects(r#"{"op":"box"}"#, "needs size");
+    rejects(r#"{"op":"sphere"}"#, "needs radius");
+    rejects(r#"{"op":"sphere","diameter":50}"#, "diameter");
+    rejects(r#"{"op":"cylinder","radius":5}"#, "needs height");
+    rejects(r#"{"op":"sphere","radius":5,"height":9}"#, "does not use height");
+    rejects(r#"{"op":"linear_array","count":3,"children":[{"op":"sphere","radius":5}]}"#, "needs step");
+    rejects(r#"{"op":"polar_array","children":[{"op":"sphere","radius":5}]}"#, "needs count");
+    rejects(r#"{"op":"pyramid"}"#, "Use one of");
+}
+
+#[test]
+fn a_value_out_of_range_is_an_error_and_not_another_value() {
+    rejects(r#"{"op":"box","size":[10,-10,10]}"#, "over 0");
+    rejects(r#"{"op":"box","size":[10,1e12,10]}"#, "up to");
+    rejects(r#"{"op":"sphere","radius":5,"translate":[1e300,0,0]}"#, "translate");
+    rejects(r#"{"op":"sphere","radius":5,"scale":0}"#, "scale");
+    rejects(r#"{"op":"sphere","radius":5,"scale":200}"#, "scale");
+    rejects(r#"{"op":"box","size":[10,10,10],"round":9}"#, "round");
+    rejects(r#"{"op":"mirror","axis":"up","children":[{"op":"sphere","radius":5}]}"#, "axis");
+    rejects(r#"{"op":"linear_array","count":100,"step":[20,0,0],"children":[{"op":"sphere","radius":5}]}"#, "count");
+    for color in ["red", "ñaaña", "éé12", "+1+2+3"] {
+        rejects(&format!(r#"{{"op":"sphere","radius":5,"color":"{color}"}}"#), "RRGGBB");
+    }
+    assert!(ask(r#"{"resolution":5000,"root":{"op":"sphere","radius":5}}"#).unwrap_err().contains("resolution"));
+    // One copy is one piece, not two.
+    near(root(r#"{"op":"linear_array","count":1,"step":[20,0,0],"children":[{"op":"box","size":[10,10,10]}]}"#).volume_mm3, 1000.0, 0.01);
+}
+
+#[test]
+fn an_unknown_material_does_not_weigh_as_pla() {
+    let with = |extra: &str| ask(&format!(r#"{{{extra}"root":{{"op":"box","size":[10,10,10]}}}}"#));
+    assert!(with(r#""material":"unobtainium","#).unwrap_err().contains("aluminum_6061"));
+    near(with(r#""material":"unobtainium","density_g_cm3":5,"#).unwrap().estimated_mass_g, 5.0, 0.01);
+    near(with(r#""material":"Aluminum 6061","#).unwrap().estimated_mass_g, 2.7, 0.01);
+    assert!(with(r#""material":"pla","density_g_cm3":5,"#).unwrap_err().contains("only one"));
+    assert!(with("").unwrap().warnings.iter().any(|w| w.contains("material")));
+}
+
+#[test]
+fn contact_follows_the_measured_gap() {
+    let ball = |x: f64| format!(r#"{{"op":"sphere","radius":10,"translate":[{x},0,0]}}"#);
+    for (x, status, gap) in [(23.0, "CLEARANCE", 3.0), (20.1, "CLEARANCE", 0.1), (20.0, "TOUCHING", 0.0), (19.97, "COLLISION", -0.03), (19.0, "COLLISION", -1.0)] {
+        let p = pair(&ball(0.0), &ball(x));
+        assert_eq!(p.status, status, "{x}");
+        assert!((p.min_signed_gap_mm - gap).abs() < 0.005, "{x}: {}", p.min_signed_gap_mm);
+    }
+    // An M3 bolt in a 3.2 mm hole has 0.1 mm around it.
+    let plate = r#"{"op":"subtract","children":[{"op":"box","size":[12,4,12]},{"op":"cylinder","radius":1.6,"height":6}]}"#;
+    let p = pair(plate, r#"{"op":"cylinder","radius":1.5,"height":10}"#);
+    assert_eq!(p.status, "CLEARANCE");
+    assert!((p.clearance_mm - 0.1).abs() < 0.005, "{}", p.clearance_mm);
+    // Corner to corner, where no triangle of the mesh reaches the corner.
+    let cube = |t: f64| format!(r#"{{"op":"box","size":[10,10,10],"translate":[{t},{t},{t}]}}"#);
+    let p = pair(&cube(0.0), &cube(11.0));
+    assert!((p.clearance_mm - 3f64.sqrt()).abs() < 0.01, "{}", p.clearance_mm);
+}
+
+fn stable(parts: &str) -> bool {
+    ask(&format!(r#"{{"parts":[{parts}]}}"#)).unwrap().assembly.unwrap().tipping_stable
+}
+
+#[test]
+fn stability_looks_at_the_outline_of_what_rests() {
+    let part = |name: &str, material: &str, node: &str| format!(r#"{{"name":"{name}","material":"{material}","root":{node}}}"#);
+    // A foot in the shape of an L, and the weight over the corner that it does not have.
+    let foot = r#"{"op":"union","children":[{"op":"box","size":[60,6,12],"translate":[0,3,-24]},{"op":"box","size":[12,6,60],"translate":[-24,3,0]}]}"#;
+    let weight = |x: f64, z: f64| format!(r#"{{"op":"box","size":[20,20,20],"translate":[{x},16,{z}]}}"#);
+    assert!(!stable(&[part("foot", "pla", foot), part("weight", "steel", &weight(20.0, 20.0))].join(",")));
+    assert!(stable(&[part("foot", "pla", foot), part("weight", "steel", &weight(-15.0, -15.0))].join(",")));
+    // A ball rests on one point; a table, on the outline of its four legs.
+    assert!(!stable(&part("ball", "steel", r#"{"op":"sphere","radius":10}"#)));
+    let table = r#"{"op":"union","children":[{"op":"box","size":[80,6,80],"translate":[0,40,0]},{"op":"polar_array","count":4,"array_radius":45,"children":[{"op":"cylinder","radius":4,"height":40,"translate":[0,20,0]}]}]}"#;
+    assert!(stable(&part("table", "oak_wood", table)));
+}
+
+#[test]
+fn an_assembly_turns_with_the_weight_of_each_part() {
+    // Steel and plastic, 30 mm apart: the average density around the middle is wrong.
+    let d = ask(r#"{"parts":[{"name":"s","material":"steel_304","root":{"op":"box","size":[10,10,10]}},
+        {"name":"p","material":"pla","root":{"op":"box","size":[10,10,10],"translate":[30,0,0]}}]}"#).unwrap();
+    let (ms, mp) = (7.93e-3, 1.24e-3);
+    let own = (ms + mp) * (2.0 * 0.01f64.powi(2)) / 12.0;
+    let apart = ms * mp / (ms + mp) * 0.03f64.powi(2);
+    near(d.inertia_diagonal_kg_m2[0], own, 0.02);
+    near(d.inertia_diagonal_kg_m2[1], own + apart, 0.02);
+    near(d.estimated_mass_g, 9.17, 0.01);
+}
+
+#[test]
+fn a_part_without_material_takes_the_one_of_the_scene() {
+    let d = ask(r#"{"material":"copper","parts":[{"name":"a","root":{"op":"box","size":[10,10,10]}}]}"#).unwrap();
+    near(d.estimated_mass_g, 8.96, 0.01);
+    assert!(ask(r#"{"root":{"op":"sphere","radius":5},"parts":[{"name":"a","root":{"op":"sphere","radius":5}}]}"#).unwrap_err().contains("not both"));
+}
+
+#[test]
+fn small_parts_keep_their_figures() {
+    let d = root(r#"{"op":"sphere","radius":1.5}"#);
+    let (m, r) = (d.estimated_mass_g / 1000.0, 1.5e-3);
+    near(d.inertia_diagonal_kg_m2[0], 0.4 * m * r * r, 0.02);
+}
+
+#[test]
+fn too_many_copies_end_in_an_error_and_not_in_a_wait() {
+    let mut node = r#"{"op":"box","size":[900,900,900]}"#.to_string();
+    for _ in 0..4 {
+        node = format!(r#"{{"op":"linear_array","count":64,"step":[1,0,0],"children":[{node}]}}"#);
+    }
+    rejects(&node, "too heavy");
+}
