@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::assembly::AssemblyReport;
 use crate::scene::{CompiledNode, Vec3};
 
 #[derive(Debug, Clone)]
@@ -18,12 +19,15 @@ pub struct Triangle {
     pub v1: Vec3,
     pub v2: Vec3,
     pub normal: Vec3,
+    /// Exact grid-edge topological keys for crack-free, quantization-free watertightness!
+    pub edge_keys: [(usize, usize); 3],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeometryDiagnostics {
     pub title: String,
     pub resolution: usize,
+    pub voxel_size_mm: f64,
     pub triangles: usize,
     pub vertices: usize,
     pub volume_mm3: f64,
@@ -33,15 +37,21 @@ pub struct GeometryDiagnostics {
     pub bbox_max_mm: [f64; 3],
     pub dimensions_mm: [f64; 3],
     pub center_of_mass_mm: [f64; 3],
+    pub inertia_diagonal_kg_m2: [f64; 3],
     pub watertight: bool,
     pub open_boundary_edges: usize,
     pub connected_components: usize,
+    pub internal_cavities: usize,
     pub floating_parts_warning: bool,
+    pub thin_wall_warning: bool,
+    pub material_name: String,
     pub density_g_cm3: f64,
     pub estimated_mass_g: f64,
     pub stl_sha256: String,
     pub mesh_ms: f64,
     pub render_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assembly: Option<AssemblyReport>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,24 +92,42 @@ fn interp(p0: Vec3, d0: f64, p1: Vec3, d1: f64) -> Vec3 {
 }
 
 #[inline]
-fn push_oriented_tri(out: &mut Vec<Triangle>, a: Vec3, b: Vec3, c: Vec3, ref_dir: Vec3) {
+fn edge_key(a: usize, b: usize) -> (usize, usize) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+#[inline]
+fn push_oriented_tri(
+    out: &mut Vec<Triangle>,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    ka: (usize, usize),
+    kb: (usize, usize),
+    kc: (usize, usize),
+    ref_dir: Vec3,
+) {
     let e1 = b.sub(a);
     let e2 = c.sub(a);
     let n = e1.cross(e2);
     let l = n.len();
-    if l < 1e-12 {
-        return;
-    }
-    if n.dot(ref_dir) >= 0.0 {
-        out.push(Triangle { v0: a, v1: b, v2: c, normal: n.mul(1.0 / l) });
+    let unit_n = if l > 1e-18 {
+        n.mul(1.0 / l)
     } else {
-        out.push(Triangle { v0: a, v1: c, v2: b, normal: n.mul(-1.0 / l) });
+        ref_dir.normalize()
+    };
+    if n.dot(ref_dir) >= 0.0 {
+        out.push(Triangle { v0: a, v1: b, v2: c, normal: unit_n, edge_keys: [ka, kb, kc] });
+    } else {
+        out.push(Triangle { v0: a, v1: c, v2: b, normal: unit_n.mul(-1.0), edge_keys: [ka, kc, kb] });
     }
 }
 
-/// Polygonize one tetrahedron `(pts[0..4], vals[0..4])` where inside is `val < 0.0`.
+/// Polygonize one tetrahedron `(pts[0..4], vals[0..4], gids[0..4])` where inside is `val < 0.0`.
+/// Because grid SDF values apply Simulation of Simplicity (never exact 0.0), every cut edge is
+/// strictly interior and uniquely keyed by `(min(gid_a, gid_b), max(gid_a, gid_b))`.
 #[inline]
-fn polygonize_tet(pts: [Vec3; 4], vals: [f64; 4], out: &mut Vec<Triangle>) {
+fn polygonize_tet(pts: [Vec3; 4], vals: [f64; 4], gids: [usize; 4], out: &mut Vec<Triangle>) {
     let mut inside = [0usize; 4];
     let mut outside = [0usize; 4];
     let mut n_in = 0usize;
@@ -125,9 +153,11 @@ fn polygonize_tet(pts: [Vec3; 4], vals: [f64; 4], out: &mut Vec<Triangle>) {
         let p0 = interp(pts[i0], vals[i0], pts[o0], vals[o0]);
         let p1 = interp(pts[i0], vals[i0], pts[o1], vals[o1]);
         let p2 = interp(pts[i0], vals[i0], pts[o2], vals[o2]);
-        // Outward normal points from inside vertex i0 toward outside centroid
+        let k0 = edge_key(gids[i0], gids[o0]);
+        let k1 = edge_key(gids[i0], gids[o1]);
+        let k2 = edge_key(gids[i0], gids[o2]);
         let out_c = pts[o0].add(pts[o1]).add(pts[o2]).mul(1.0 / 3.0).sub(pts[i0]);
-        push_oriented_tri(out, p0, p1, p2, out_c);
+        push_oriented_tri(out, p0, p1, p2, k0, k1, k2, out_c);
     } else if n_in == 3 {
         let o0 = outside[0];
         let i0 = inside[0];
@@ -136,9 +166,12 @@ fn polygonize_tet(pts: [Vec3; 4], vals: [f64; 4], out: &mut Vec<Triangle>) {
         let p0 = interp(pts[i0], vals[i0], pts[o0], vals[o0]);
         let p1 = interp(pts[i1], vals[i1], pts[o0], vals[o0]);
         let p2 = interp(pts[i2], vals[i2], pts[o0], vals[o0]);
+        let k0 = edge_key(gids[i0], gids[o0]);
+        let k1 = edge_key(gids[i1], gids[o0]);
+        let k2 = edge_key(gids[i2], gids[o0]);
         let in_c = pts[i0].add(pts[i1]).add(pts[i2]).mul(1.0 / 3.0);
         let out_dir = pts[o0].sub(in_c);
-        push_oriented_tri(out, p0, p1, p2, out_dir);
+        push_oriented_tri(out, p0, p1, p2, k0, k1, k2, out_dir);
     } else {
         // n_in == 2, n_out == 2 -> quad split into 2 triangles
         let i0 = inside[0];
@@ -149,9 +182,13 @@ fn polygonize_tet(pts: [Vec3; 4], vals: [f64; 4], out: &mut Vec<Triangle>) {
         let p01 = interp(pts[i0], vals[i0], pts[o1], vals[o1]);
         let p10 = interp(pts[i1], vals[i1], pts[o0], vals[o0]);
         let p11 = interp(pts[i1], vals[i1], pts[o1], vals[o1]);
+        let k00 = edge_key(gids[i0], gids[o0]);
+        let k01 = edge_key(gids[i0], gids[o1]);
+        let k10 = edge_key(gids[i1], gids[o0]);
+        let k11 = edge_key(gids[i1], gids[o1]);
         let out_dir = pts[o0].add(pts[o1]).sub(pts[i0].add(pts[i1]));
-        push_oriented_tri(out, p00, p01, p11, out_dir);
-        push_oriented_tri(out, p00, p11, p10, out_dir);
+        push_oriented_tri(out, p00, p01, p11, k00, k01, k11, out_dir);
+        push_oriented_tri(out, p00, p11, p10, k00, k11, k10, out_dir);
     }
 }
 
@@ -177,7 +214,8 @@ pub fn extract_mesh(
     let ny = ((g_span.y / step).ceil() as usize).max(4) + 1;
     let nz = ((g_span.z / step).ceil() as usize).max(4) + 1;
 
-    // Sample SDF grid deterministically in parallel by Z slice
+    // Sample SDF grid deterministically in parallel by Z slice with Simulation of Simplicity
+    // (exact zeros are perturbed to +1e-9 so iso-surface never degenerates on grid vertices!)
     let slices: Vec<Vec<f64>> = (0..nz)
         .into_par_iter()
         .map(|iz| {
@@ -188,7 +226,12 @@ pub fn extract_mesh(
                 let row_off = iy * nx;
                 for ix in 0..nx {
                     let x = g_min.x + ix as f64 * step;
-                    slice[row_off + ix] = root.eval_dist(Vec3::new(x, y, z));
+                    let d = root.eval_dist(Vec3::new(x, y, z));
+                    slice[row_off + ix] = if d.abs() < 1e-9 {
+                        if d.is_sign_negative() { -1e-9 } else { 1e-9 }
+                    } else {
+                        d
+                    };
                 }
             }
             slice
@@ -196,6 +239,7 @@ pub fn extract_mesh(
         .collect();
 
     // Polygonize Z slabs in parallel, then flatten in strict Z order for bit-exact determinism
+    let slab_stride = nx * ny;
     let slab_tris: Vec<Vec<Triangle>> = (0..(nz - 1))
         .into_par_iter()
         .map(|iz| {
@@ -204,6 +248,8 @@ pub fn extract_mesh(
             let s1 = &slices[iz + 1];
             let z0 = g_min.z + iz as f64 * step;
             let z1 = z0 + step;
+            let g0_base = iz * slab_stride;
+            let g1_base = (iz + 1) * slab_stride;
 
             for iy in 0..(ny - 1) {
                 let y0 = g_min.y + iy as f64 * step;
@@ -240,10 +286,21 @@ pub fn extract_mesh(
                         Vec3::new(x0, y1, z1),
                         Vec3::new(x1, y1, z1),
                     ];
+                    let g = [
+                        g0_base + r0 + ix,
+                        g0_base + r0 + ix + 1,
+                        g0_base + r1 + ix,
+                        g0_base + r1 + ix + 1,
+                        g1_base + r0 + ix,
+                        g1_base + r0 + ix + 1,
+                        g1_base + r1 + ix,
+                        g1_base + r1 + ix + 1,
+                    ];
                     for tet in &KUHN_TETS {
                         polygonize_tet(
                             [c[tet[0]], c[tet[1]], c[tet[2]], c[tet[3]]],
                             [d[tet[0]], d[tet[1]], d[tet[2]], d[tet[3]]],
+                            [g[tet[0]], g[tet[1]], g[tet[2]], g[tet[3]]],
                             &mut tris,
                         );
                     }
@@ -262,15 +319,11 @@ pub fn extract_mesh(
         triangles.extend(slab);
     }
 
-    // Deduplicate vertices (quantized to 1e-5 mm) for clean OBJ + watertight edge audit
-    let mut vmap: HashMap<(i64, i64, i64), usize> = HashMap::with_capacity(triangles.len());
+    // Deduplicate vertices by EXACT grid-edge topological key (zero float-rounding seam cracks!)
+    let mut vmap: HashMap<(usize, usize), usize> = HashMap::with_capacity(triangles.len());
     let mut unique_verts: Vec<Vec3> = Vec::with_capacity(triangles.len() / 2);
     let mut face_indices: Vec<[usize; 3]> = Vec::with_capacity(triangles.len());
     let mut edge_counts: HashMap<(usize, usize), usize> = HashMap::with_capacity(triangles.len() * 2);
-
-    let quant = |v: Vec3| -> (i64, i64, i64) {
-        ((v.x * 1e5).round() as i64, (v.y * 1e5).round() as i64, (v.z * 1e5).round() as i64)
-    };
 
     let mut bmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut bmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -280,11 +333,10 @@ pub fn extract_mesh(
 
     for tri in &triangles {
         let mut idx = [0usize; 3];
-        for (slot, &v) in [tri.v0, tri.v1, tri.v2].iter().enumerate() {
+        for (slot, (&v, &ekey)) in [tri.v0, tri.v1, tri.v2].iter().zip(tri.edge_keys.iter()).enumerate() {
             bmin = bmin.min_comp(v);
             bmax = bmax.max_comp(v);
-            let key = quant(v);
-            let vid = *vmap.entry(key).or_insert_with(|| {
+            let vid = *vmap.entry(ekey).or_insert_with(|| {
                 let id = unique_verts.len();
                 unique_verts.push(v);
                 id
@@ -317,12 +369,40 @@ pub fn extract_mesh(
     } else {
         bmin.add(bmax).mul(0.5)
     };
+
+    // Exact diagonal inertia tensor (kg*m^2) about Center of Mass via signed tetrahedron integration
+    let density = density_g_cm3.clamp(0.1, 25.0);
+    let rho_kg_mm3 = density * 1e-6; // 1 g/cm^3 = 1e-6 kg/mm^3
+    let (mut ixx_mm5, mut iyy_mm5, mut izz_mm5) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for tri in &triangles {
+        let p0 = tri.v0.sub(com);
+        let p1 = tri.v1.sub(com);
+        let p2 = tri.v2.sub(com);
+        let dv = p0.dot(p1.cross(p2)) / 6.0;
+        let sx2 = p0.x * p0.x + p1.x * p1.x + p2.x * p2.x + p0.x * p1.x + p1.x * p2.x + p2.x * p0.x;
+        let sy2 = p0.y * p0.y + p1.y * p1.y + p2.y * p2.y + p0.y * p1.y + p1.y * p2.y + p2.y * p0.y;
+        let sz2 = p0.z * p0.z + p1.z * p1.z + p2.z * p2.z + p0.z * p1.z + p1.z * p2.z + p2.z * p0.z;
+        ixx_mm5 += dv * (sy2 + sz2) / 10.0;
+        iyy_mm5 += dv * (sx2 + sz2) / 10.0;
+        izz_mm5 += dv * (sx2 + sy2) / 10.0;
+    }
+    // Convert kg*mm^2 -> kg*m^2 (1 mm^2 = 1e-6 m^2)
+    let i_scale = rho_kg_mm3 * 1e-6;
+    let round_sci = |v: f64| (v.abs() * 1e9).round() / 1e9;
+    let inertia_diagonal_kg_m2 = [
+        round_sci(ixx_mm5 * i_scale),
+        round_sci(iyy_mm5 * i_scale),
+        round_sci(izz_mm5 * i_scale),
+    ];
+
     let open_boundary_edges = edge_counts.values().filter(|&&c| c % 2 != 0).count();
     let watertight = open_boundary_edges == 0;
 
-    // Exact connected-component count via iterative Union-Find (detects floating/unprintable islands)
-    let connected_components = count_connected_components(unique_verts.len(), &face_indices);
-    let floating_parts_warning = connected_components > 1;
+    // Classify connected surface shells by signed volume:
+    // Positive volume = external solid body; Negative volume = internal hollow cavity (e.g. inside `shell`).
+    let (external_solids, internal_cavities) = classify_components(unique_verts.len(), &face_indices, &triangles);
+    let floating_parts_warning = external_solids > 1;
+    let thin_wall_warning = root.min_shell_thickness().map(|t| t < step * 1.5).unwrap_or(false);
 
     // Encode canonical Binary STL (80-byte header + u32 count + 50 bytes/triangle)
     let mut stl = Vec::with_capacity(84 + triangles.len() * 50);
@@ -360,12 +440,12 @@ pub fn extract_mesh(
 
     let dims = bmax.sub(bmin);
     let round2 = |v: f64| (v * 100.0).round() / 100.0;
-    let density = density_g_cm3.clamp(0.1, 25.0);
     let mesh_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let diagnostics = GeometryDiagnostics {
         title: title.into(),
         resolution: res,
+        voxel_size_mm: (step * 1000.0).round() / 1000.0,
         triangles: triangles.len(),
         vertices: unique_verts.len(),
         volume_mm3: round2(volume_mm3),
@@ -375,15 +455,20 @@ pub fn extract_mesh(
         bbox_max_mm: [round2(bmax.x), round2(bmax.y), round2(bmax.z)],
         dimensions_mm: [round2(dims.x), round2(dims.y), round2(dims.z)],
         center_of_mass_mm: [round2(com.x), round2(com.y), round2(com.z)],
+        inertia_diagonal_kg_m2,
         watertight,
         open_boundary_edges,
-        connected_components,
+        connected_components: external_solids,
+        internal_cavities,
         floating_parts_warning,
+        thin_wall_warning,
+        material_name: "custom".into(),
         density_g_cm3: density,
         estimated_mass_g: round2(volume_cm3 * density),
         stl_sha256,
         mesh_ms: round2(mesh_ms),
         render_ms: 0.0,
+        assembly: None,
     };
 
     Ok(ExtractedMesh {
@@ -395,9 +480,9 @@ pub fn extract_mesh(
     })
 }
 
-fn count_connected_components(num_verts: usize, faces: &[[usize; 3]]) -> usize {
-    if num_verts == 0 {
-        return 0;
+fn classify_components(num_verts: usize, faces: &[[usize; 3]], triangles: &[Triangle]) -> (usize, usize) {
+    if num_verts == 0 || faces.is_empty() {
+        return (0, 0);
     }
     let mut parent: Vec<usize> = (0..num_verts).collect();
     fn find(parent: &mut [usize], mut x: usize) -> usize {
@@ -418,11 +503,22 @@ fn count_connected_components(num_verts: usize, faces: &[[usize; 3]]) -> usize {
         unite(&mut parent, f[0], f[1]);
         unite(&mut parent, f[1], f[2]);
     }
-    let mut roots = std::collections::HashSet::new();
-    for i in 0..num_verts {
-        roots.insert(find(&mut parent, i));
+    let mut comp_vol: HashMap<usize, f64> = HashMap::new();
+    for (f, tri) in faces.iter().zip(triangles.iter()) {
+        let root = find(&mut parent, f[0]);
+        let v6 = tri.v0.dot(tri.v1.cross(tri.v2));
+        *comp_vol.entry(root).or_insert(0.0) += v6;
     }
-    roots.len()
+    let mut external = 0usize;
+    let mut cavities = 0usize;
+    for &vol6 in comp_vol.values() {
+        if vol6 >= 0.0 {
+            external += 1;
+        } else {
+            cavities += 1;
+        }
+    }
+    (external, cavities)
 }
 
 /// Encode a standards-compliant glTF 2.0 Binary (.glb) with per-vertex POSITION, NORMAL, and linear COLOR_0.
@@ -573,9 +669,13 @@ mod tests {
             minor_radius: None,
             height: None,
             round: None,
+            from: None,
+            to: None,
             smooth_k: 0.0,
             count: None,
             array_radius: None,
+            step: None,
+            centered: true,
             axis: None,
             thickness: None,
             children: vec![],
@@ -612,9 +712,13 @@ mod tests {
             minor_radius: None,
             height: None,
             round: None,
+            from: None,
+            to: None,
             smooth_k: 0.0,
             count: None,
             array_radius: None,
+            step: None,
+            centered: true,
             axis: None,
             thickness: None,
             children: vec![],
@@ -633,9 +737,13 @@ mod tests {
             minor_radius: None,
             height: None,
             round: None,
+            from: None,
+            to: None,
             smooth_k: 0.0,
             count: None,
             array_radius: None,
+            step: None,
+            centered: true,
             axis: None,
             thickness: None,
             children: vec![make_sph(-12.0), make_sph(12.0)],
