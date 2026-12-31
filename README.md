@@ -6,7 +6,7 @@
 
 1. **Watertight Binary `.STL`, Colored Binary glTF 2.0 `.GLB`, and Wavefront `.OBJ`** via 6-tetrahedron Kuhn Marching Tetrahedra with **Simulation of Simplicity** + exact grid-edge topological keys (`0` seam cracks, same `SHA-256` on every run).
 2. **`1600×900` 4-View Studio Engineering Sheet `.PNG`** (Hero 3/4 isometric perspective with PBR lighting, soft shadows & 5-tap SDF AO + Front/Top/Side orthographic views).
-3. **Physical Diagnostics & Multi-Material Assembly Audit ("3D Calipers + Physics"):** `volume_cm3`, `surface_area_mm2`, `dimensions_mm`, `center_of_mass_mm`, `inertia_diagonal_kg_m2`, `voxel_size_mm`, `watertight`, `connected_components` (external solids) vs `internal_cavities`, `thin_wall_warning`, `volume_uncertainty_pct`, `warnings`, 13 built-in engineering materials (`aluminum_6061`, `steel_304`, `titanium_ti64`, `copper`, `pla`, `carbon_fiber`, etc.), pairwise **`COLLISION` / `TOUCHING` / `CLEARANCE`** audit (`penetration_mm`, `interference_mm3`, `clearance_mm`), `tipping_stable`, and canonical SI **`sci_handoff`** quantities ready for the core `CGRM` physics/chemistry kernel.
+3. **Physical Diagnostics & Multi-Material Assembly Audit ("3D Calipers + Physics"):** `volume_cm3`, `surface_area_mm2`, `dimensions_mm`, `center_of_mass_mm`, `inertia_diagonal_kg_m2`, `voxel_size_mm`, `watertight`, `connected_components` (external solids) vs `internal_cavities`, `thin_wall_warning`, `volume_uncertainty_pct`, `mesh_volume_error_pct`, `warnings`, 13 built-in engineering materials (`aluminum_6061`, `steel_304`, `titanium_ti64`, `copper`, `pla`, `carbon_fiber`, etc.), pairwise **`COLLISION` / `TOUCHING` / `CLEARANCE`** audit (`penetration_mm`, `interference_mm3`, `clearance_mm`), `tipping_stable`, and canonical SI **`sci_handoff`** quantities ready for the core `CGRM` physics/chemistry kernel.
 
 ---
 
@@ -45,7 +45,7 @@
 | **Off-Axis `polar_array` (4× `R=4, H=10 mm`)** | `2,010.6 mm³` | `1,995.4 mm³` (`0.76%` error, `0%` sector clipping) | Fixed multi-instance evaluation |
 | **Bi-Material `shaft_assembly` (Al 6061 + Steel 304)** | `0.500 mm` radial clearance | `CLEARANCE = 0.500 mm`, `185.89 g`, `tipping_stable: true` | Full `sci_handoff` SI output |
 
-The volume of a mesh is a little under the volume of the shape, because flat triangles cut across curves: a fraction of a percent when there are many cells across each detail, more when there are few. The engine measures it twice on the same grid. `volume_uncertainty_pct` says how far apart both are, a warning explains it over 2%, and over 10%, or when a piece is thinner than one cell, the request is refused with the resolution it needs. A misspelt field, a missing size or an unknown material is an error too.
+Volume, mass, center of mass, inertia, surface and size are measured on the shape itself and not on its mesh, which cuts edges and tips short. `volume_uncertainty_pct` is the margin of the volume, usually a few hundredths of a percent. `mesh_volume_error_pct` says how much the files (STL, GLB, OBJ) lose, and `warnings` says it when it matters, as with the tip of a cone. When the mesh would be off by over 10%, or a piece is thinner than one cell, the request is refused with the resolution it needs. A misspelt field, a missing size or an unknown material is an error too, and a cutter that cuts nothing is a warning.
 
 ---
 

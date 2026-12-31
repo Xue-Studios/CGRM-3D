@@ -4,13 +4,14 @@
 
 pub mod assembly;
 pub mod materials;
+pub mod measure;
 pub mod mesh;
 pub mod render;
 pub mod scene;
 
 use std::time::Instant;
 
-pub use assembly::{analyze_assembly, AssemblyReport, PairInteraction, PartSummary};
+pub use assembly::{analyze_assembly, AssemblyReport, PairInteraction, PartSummary, SciQuantity};
 pub use materials::{lookup_material, resolve_material, MaterialProps, MATERIALS};
 pub use mesh::{extract_mesh, ExtractedMesh, GeometryDiagnostics};
 pub use render::render_studio_sheet_png;
@@ -28,10 +29,10 @@ const MAX_SHEET_SHAPES: f64 = 400.0;
 /// Compile a `Scene3DSpec` (single-part `root` OR multi-part `parts` assembly)
 /// into a watertight STL/GLB/OBJ mesh, exact physical diagnostics, collision/clearance audit, and optional 4-view PNG.
 pub fn build_scene(spec: &Scene3DSpec, render_png: bool) -> Result<BuiltModel, String> {
-    // The density of the scene, when it is not the default one.
-    let density = Some(spec.density_g_cm3).filter(|d| *d != 1.24);
+    let density = spec.density_g_cm3;
     let no_material = "No material was given: the mass is for a density of 1.24 g/cm3 (PLA).";
     let mut guessed = false;
+    let mut yield_mpa = 0.0;
     let (effective_root, assembly_opt, mat_name, eff_density) = if !spec.parts.is_empty() {
         if spec.root.is_some() {
             return Err("Give either 'root' (one part) or 'parts' (an assembly), not both.".into());
@@ -58,12 +59,13 @@ pub fn build_scene(spec: &Scene3DSpec, render_png: bool) -> Result<BuiltModel, S
         let avg_rho = if asm.total_volume_cm3 > 1e-9 {
             asm.total_mass_g / asm.total_volume_cm3
         } else {
-            spec.density_g_cm3
+            1.24
         };
         (union_root, Some(asm), "multi_material_assembly".to_string(), avg_rho)
     } else if let Some(ref r) = spec.root {
         let mat = resolve_material(spec.material.as_deref(), density)?;
         guessed = spec.material.is_none() && density.is_none();
+        yield_mpa = mat.yield_strength_mpa;
         (r.clone(), None, mat.name, mat.density_g_cm3)
     } else {
         return Err("Scene3DSpec must define either 'root' (single part) or non-empty 'parts' (assembly).".into());
@@ -77,8 +79,26 @@ pub fn build_scene(spec: &Scene3DSpec, render_png: bool) -> Result<BuiltModel, S
         mesh.diagnostics.estimated_mass_g = asm.total_mass_g;
         mesh.diagnostics.center_of_mass_mm = asm.weighted_center_of_mass_mm;
         mesh.diagnostics.inertia_diagonal_kg_m2 = asm.inertia_diagonal_kg_m2;
+        // What was said about a part is not said again about the whole.
+        mesh.diagnostics.warnings.retain(|w| !asm.warnings.iter().any(|a| a.ends_with(w.as_str())));
         mesh.diagnostics.warnings.extend(asm.warnings.iter().cloned());
         mesh.diagnostics.assembly = Some(asm);
+    } else {
+        let d = &mesh.diagnostics;
+        let mut si = vec![
+            ("mass", d.estimated_mass_g * 1e-3, "kg"),
+            ("volume", d.volume_mm3 * 1e-9, "m^3"),
+            ("density", d.density_g_cm3 * 1e3, "kg/m^3"),
+            ("surface_area", d.surface_area_mm2 * 1e-6, "m^2"),
+        ];
+        let com = mesh.mass_props.com;
+        si.extend([("center_of_mass_x", com.x), ("center_of_mass_y", com.y), ("center_of_mass_z", com.z)].map(|(n, v)| (n, (v * 1e3).round() * 1e-6, "m")));
+        let i = d.inertia_diagonal_kg_m2;
+        si.extend([("inertia_xx", i[0], "kg*m^2"), ("inertia_yy", i[1], "kg*m^2"), ("inertia_zz", i[2], "kg*m^2")]);
+        if yield_mpa > 0.0 {
+            si.push(("yield_strength", yield_mpa * 1e6, "Pa"));
+        }
+        mesh.diagnostics.sci_handoff = si.into_iter().map(|(n, v, u)| (n.to_string(), SciQuantity { value: mesh::sig7(v), unit: u.into() })).collect();
     }
 
     if guessed {
@@ -123,9 +143,9 @@ Primitives (all accept optional translate:[x,y,z], rotate_deg:[rx,ry,rz], scale,
 - "cylinder": radius, height, round? (along Y; rotate_deg:[90,0,0] for Z, [0,0,90] for X)
 - "cone": radius_bottom, radius_top, height
 - "torus": major_radius, minor_radius
-- "capsule": radius, height
-- "hex_prism": radius, height
-- "strut": from:[x1,y1,z1], to:[x2,y2,z2], radius (connects any two 3D points with ZERO Euler angles — ideal for chemical bonds, trusses, legs!)
+- "capsule": radius, height (the round ends add radius at each side)
+- "hex_prism": radius (center to flat side, half the wrench size), height
+- "strut": from:[x1,y1,z1], to:[x2,y2,z2], radius (connects any two 3D points with ZERO Euler angles — ideal for chemical bonds, trusses, legs! its round ends reach radius beyond each point)
 
 Operations:
 - "union": children:[...], smooth_k?
@@ -134,7 +154,8 @@ Operations:
 - "polar_array": count (1..64), array_radius, axis:"x"|"y"|"z", children:[child] (every copy is whole, also off-axis)
 - "linear_array": count (1..64), step:[dx,dy,dz], centered:true|false, children:[child] (ideal for heatsink fins, grids, bolt rows!)
 - "mirror": axis:"x"|"y"|"z", children:[child] (keeps the child and adds its reflection)
-- "shell": thickness, children:[child]"##;
+- "shell": thickness, children:[child] (half of the wall goes outside the child)
+Every primitive is centered on its translate. After building, read `warnings`: a hole that misses the piece is said there."##;
 
 pub fn list_presets() -> &'static [&'static str] {
     &["gear", "flange", "benzene", "gyro_core", "heatsink", "shaft_assembly"]
@@ -228,7 +249,7 @@ pub fn preset_spec(name: &str) -> Result<Scene3DSpec, String> {
                 title: "PARAMETRIC 14-TOOTH SPUR GEAR (KEYED HUB)".into(),
                 resolution: 88,
                 material: Some("steel_304".into()),
-                density_g_cm3: 7.93,
+                density_g_cm3: Some(7.93),
                 root: Some(root),
                 parts: vec![],
             })
@@ -297,7 +318,7 @@ pub fn preset_spec(name: &str) -> Result<Scene3DSpec, String> {
                 title: "BEARING MOUNTING FLANGE (FILLETED GUSSETS)".into(),
                 resolution: 84,
                 material: Some("aluminum_6061".into()),
-                density_g_cm3: 2.70,
+                density_g_cm3: Some(2.70),
                 root: Some(root),
                 parts: vec![],
             })
@@ -364,7 +385,7 @@ pub fn preset_spec(name: &str) -> Result<Scene3DSpec, String> {
                 title: "BENZENE C6H6 MOLECULAR MODEL (AROMATIC PI-RINGS)".into(),
                 resolution: 86,
                 material: Some("pla".into()),
-                density_g_cm3: 1.24,
+                density_g_cm3: Some(1.24),
                 root: Some(root),
                 parts: vec![],
             })
@@ -428,7 +449,7 @@ pub fn preset_spec(name: &str) -> Result<Scene3DSpec, String> {
                 title: "CSG GYROSCOPIC CAGE & FLOATING CORE".into(),
                 resolution: 84,
                 material: Some("pla".into()),
-                density_g_cm3: 1.24,
+                density_g_cm3: Some(1.24),
                 root: Some(root),
                 parts: vec![],
             })
@@ -477,7 +498,7 @@ pub fn preset_spec(name: &str) -> Result<Scene3DSpec, String> {
                 title: "ALUMINUM CPU HEATSINK (7 LINEAR FINS)".into(),
                 resolution: 88,
                 material: Some("aluminum_6061".into()),
-                density_g_cm3: 2.70,
+                density_g_cm3: Some(2.70),
                 root: Some(root),
                 parts: vec![],
             })
@@ -509,7 +530,7 @@ pub fn preset_spec(name: &str) -> Result<Scene3DSpec, String> {
                 title: "BI-MATERIAL HOUSING + SHAFT CLEARANCE ASSEMBLY".into(),
                 resolution: 76,
                 material: None,
-                density_g_cm3: 2.70,
+                density_g_cm3: Some(2.70),
                 root: None,
                 parts: vec![
                     PartSpec {

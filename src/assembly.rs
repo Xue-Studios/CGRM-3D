@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::measure::{measure, Local};
 use crate::materials::{resolve_material, MaterialProps};
 use crate::mesh::{extract, sig7, ExtractedMesh, Triangle, MAX_MESH_WORK};
 use crate::scene::{compile_node, CompiledNode, PartSpec, Vec3};
@@ -230,9 +231,7 @@ fn analyze_pair(
         let dx = span.x / nx as f64;
         let dy = span.y / ny as f64;
         let dz = span.z / nz as f64;
-        let voxel_vol = dx * dy * dz;
 
-        let mut hit_count = 0usize;
         for iz in 0..nz {
             let z = ov_min.z + (iz as f64 + 0.5) * dz;
             for iy in 0..ny {
@@ -246,7 +245,6 @@ fn analyze_pair(
                     }
                     let db = node_b.eval_dist(p);
                     if db < 0.0 {
-                        hit_count += 1;
                         if da + db < min_gap {
                             min_gap = da + db;
                             best_pt = p;
@@ -255,7 +253,12 @@ fn analyze_pair(
                 }
             }
         }
-        interference_mm3 = hit_count as f64 * voxel_vol;
+        // The space that both fill, measured like any other solid.
+        let shared = |c: Vec3, r: f64| {
+            let (a, b) = (node_a.near(c, r)?, node_b.near(c, r)?);
+            Some(Local { cost: a.cost + b.cost, dist: move |p: Vec3| (a.dist)(p).max((b.dist)(p)) })
+        };
+        interference_mm3 = measure(&shared, ov_min, ov_max, 2e7).volume;
     }
 
     // 3. From there, walk to the exact place
@@ -294,6 +297,9 @@ pub fn analyze_assembly(parts_spec: &[PartSpec], resolution: usize) -> Result<As
     }
     if parts_spec.len() > 16 {
         return Err("Assembly supports up to 16 named parts.".into());
+    }
+    if let Some(p) = parts_spec.iter().enumerate().find_map(|(i, p)| parts_spec[..i].iter().any(|q| q.name == p.name).then_some(p)) {
+        return Err(format!("Two parts are called '{}', and the report could not tell them apart. Give each its own name.", p.name));
     }
 
     let max_work = MAX_MESH_WORK / parts_spec.len() as f64;
@@ -395,6 +401,12 @@ pub fn analyze_assembly(parts_spec: &[PartSpec], resolution: usize) -> Result<As
     if total_vol_cm3 > 1e-9 {
         let eff_rho_kg_m3 = (total_mass_g / total_vol_cm3) * 1000.0;
         sci_handoff.insert("effective_density".into(), SciQuantity { value: round2(eff_rho_kg_m3), unit: "kg/m^3".into() });
+    }
+    for (n, mm) in [("center_of_mass_x", weighted_com.x), ("center_of_mass_y", weighted_com.y), ("center_of_mass_z", weighted_com.z)] {
+        sci_handoff.insert(n.into(), SciQuantity { value: sig7((mm * 1e3).round() * 1e-6), unit: "m".into() });
+    }
+    for (n, v) in ["inertia_xx", "inertia_yy", "inertia_zz"].into_iter().zip(inertia) {
+        sci_handoff.insert(n.into(), SciQuantity { value: sig7(v), unit: "kg*m^2".into() });
     }
     for (idx, p) in part_summaries.iter().enumerate() {
         let key = format!("part{}_mass", idx + 1);
