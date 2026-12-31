@@ -290,8 +290,14 @@ pub(crate) fn extract(
     // of its volume or vanishes, and nothing else in the result would show it.
     let (thinnest, thin_op) = root.thinnest();
     let res_for = |cells: f64| (cells * longest / thinnest).ceil();
-    let finer = if res < MAX_RESOLUTION && res_for(2.0) <= MAX_RESOLUTION as f64 {
-        format!("Use resolution {}", res_for(4.0).clamp(res as f64 + 1.0, MAX_RESOLUTION as f64))
+    // A cut can leave a wall thinner than any piece. Twice the volume over the surface is
+    // close to the thickness of a thin wall, so one retry with this resolution is enough.
+    let enough = |volume: f64, area: f64| {
+        let wall = if area > 0.0 { (2.0 * volume / area).min(thinnest) } else { thinnest };
+        (4.0 * longest / wall).ceil().clamp(res as f64 + 1.0, MAX_RESOLUTION as f64)
+    };
+    let finer = |volume: f64, area: f64| if res < MAX_RESOLUTION && res_for(2.0) <= MAX_RESOLUTION as f64 {
+        format!("Use resolution {}", enough(volume, area))
     } else {
         format!(
             "Even resolution {MAX_RESOLUTION} is too coarse for it: build that detail as a model of its own, or make it at least {:.2} mm",
@@ -299,8 +305,10 @@ pub(crate) fn extract(
         )
     };
     if thinnest < step {
+        let exact = measure(&|c, r| root.near(c, r), root.bounds_min, root.bounds_max, 0.1 * max_work);
         return Err(format!(
-            "The thinnest piece ('{thin_op}', {thinnest:.3} mm) is smaller than one cell of the grid ({step:.3} mm), so it would vanish or lose volume. {finer}."
+            "The thinnest piece ('{thin_op}', {thinnest:.3} mm) is smaller than one cell of the grid ({step:.3} mm), so it would vanish or lose volume. {}.",
+            finer(exact.volume, exact.area)
         ));
     }
 
@@ -472,9 +480,9 @@ pub(crate) fn extract(
 
     if mesh_volume_error_pct.abs() > 10.0 {
         let advice = if thinnest < 4.0 * step {
-            format!("The thinnest piece is a '{thin_op}' of {thinnest:.3} mm. {finer}")
+            format!("The thinnest piece is a '{thin_op}' of {thinnest:.3} mm. {}", finer(volume_mm3, surface_area))
         } else if res < MAX_RESOLUTION {
-            format!("The cuts leave walls or gaps thinner than that. Use resolution {}", (2 * res).min(MAX_RESOLUTION))
+            format!("The cuts leave walls or gaps thinner than that. Use resolution {}", enough(volume_mm3, surface_area).max((2 * res).min(MAX_RESOLUTION) as f64))
         } else {
             "The cuts leave walls or gaps thinner than that: leave more material".into()
         };
