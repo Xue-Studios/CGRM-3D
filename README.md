@@ -1,24 +1,24 @@
 # CGRM-3D
 
-> **Deterministic `float64` parametric 3D CSG/SDF CAD engine, guaranteed-watertight Binary `.STL`/`.GLB`/`.OBJ` mesher, multi-material assembly collision/clearance/physics analyzer, `CGRM-Sci` SI handoff, and multi-view studio raymarcher for LLMs.**
+> **Deterministic `float64` parametric 3D CSG/SDF CAD engine, watertight Binary `.STL`/`.GLB`/`.OBJ` mesher, multi-material assembly collision/clearance/physics analyzer, `CGRM-Sci` SI handoff, and multi-view studio raymarcher for LLMs.**
 
 `CGRM-3D` v0.2.0 is a modular, zero-eval, pure-Rust 3D geometry & physical assembly coprocessor (`~785 KB` release binary) built by **Xue Studios LLC** to plug cleanly into any local or cloud LLM pipeline (including `CGRM-Lab`, MCP servers, or standalone CLIs). An LLM emits a compact parametric CSG or multi-part `assembly` JSON tree, and `CGRM-3D` compiles it deterministically in IEEE-754 `float64` millimeters into:
 
-1. **Watertight Binary `.STL`, Colored Binary glTF 2.0 `.GLB`, and Wavefront `.OBJ`** via 6-tetrahedron Kuhn Marching Tetrahedra with **Simulation of Simplicity** + exact grid-edge topological keys (`0` seam cracks, bit-exact `SHA-256`).
+1. **Watertight Binary `.STL`, Colored Binary glTF 2.0 `.GLB`, and Wavefront `.OBJ`** via 6-tetrahedron Kuhn Marching Tetrahedra with **Simulation of Simplicity** + exact grid-edge topological keys (`0` seam cracks, same `SHA-256` on every run).
 2. **`1600×900` 4-View Studio Engineering Sheet `.PNG`** (Hero 3/4 isometric perspective with PBR lighting, soft shadows & 5-tap SDF AO + Front/Top/Side orthographic views).
-3. **Exact Physical Diagnostics & Multi-Material Assembly Audit ("3D Calipers + Physics"):** `volume_cm3`, `surface_area_mm2`, `dimensions_mm`, `center_of_mass_mm`, `inertia_diagonal_kg_m2`, `voxel_size_mm`, `watertight`, `connected_components` (external solids) vs `internal_cavities`, `thin_wall_warning`, 13 built-in engineering materials (`aluminum_6061`, `steel_304`, `titanium_ti64`, `copper`, `pla`, `carbon_fiber`, etc.), pairwise **`COLLISION` / `TOUCHING` / `CLEARANCE`** audit (`penetration_mm`, `interference_mm3`, `clearance_mm`), `tipping_stable`, and canonical SI **`sci_handoff`** quantities ready for the core `CGRM` physics/chemistry kernel.
+3. **Physical Diagnostics & Multi-Material Assembly Audit ("3D Calipers + Physics"):** `volume_cm3`, `surface_area_mm2`, `dimensions_mm`, `center_of_mass_mm`, `inertia_diagonal_kg_m2`, `voxel_size_mm`, `watertight`, `connected_components` (external solids) vs `internal_cavities`, `thin_wall_warning`, `volume_uncertainty_pct`, `warnings`, 13 built-in engineering materials (`aluminum_6061`, `steel_304`, `titanium_ti64`, `copper`, `pla`, `carbon_fiber`, etc.), pairwise **`COLLISION` / `TOUCHING` / `CLEARANCE`** audit (`penetration_mm`, `interference_mm3`, `clearance_mm`), `tipping_stable`, and canonical SI **`sci_handoff`** quantities ready for the core `CGRM` physics/chemistry kernel.
 
 ---
 
 ## Visual Showcase (100% Pure-Rust Raymarched Output — Zero GPU/Blender)
 
-### Parametric 14-Tooth Spur Gear with Keyed Hub (`102,888` watertight tris · `66.8 ms` mesh)
+### Parametric 14-Tooth Spur Gear with Keyed Hub (`111,076` watertight tris · `66.8 ms` mesh)
 ![Parametric 14-Tooth Spur Gear 4-View Studio Sheet](docs/assets/gear.png)
 
-### Bearing Mounting Flange with Smooth-Filleted Gussets (`162,176` watertight tris · `98.5 ms` mesh)
+### Bearing Mounting Flange with Smooth-Filleted Gussets (`159,712` watertight tris · `98.5 ms` mesh)
 ![Bearing Mounting Flange 4-View Studio Sheet](docs/assets/flange.png)
 
-### Benzene `C6H6` 3D Molecular Model with Aromatic π-Rings (`53,204` watertight tris · `35.5 ms` mesh)
+### Benzene `C6H6` 3D Molecular Model with Aromatic π-Rings (`52,676` watertight tris · `35.5 ms` mesh)
 ![Benzene C6H6 3D Molecular Model](docs/assets/benzene.png)
 
 ### CSG Gyroscopic Cage & Core (`323,768` watertight tris · `0` open edges)
@@ -30,7 +30,7 @@
 ### Extruded Aluminum CPU Heatsink — `linear_array` + Exact Corner Bores (`v0.2.0` · `50×25×50 mm`)
 ![Aluminum CPU Heatsink 4-View Studio Sheet](docs/assets/heatsink.png)
 
-### Bi-Material Housing + Steel Shaft Assembly — `0.487 mm` Clearance Audit & Weighted COM (`v0.2.0`)
+### Bi-Material Housing + Steel Shaft Assembly — `0.500 mm` Clearance Audit & Weighted COM (`v0.2.0`)
 ![Bi-Material Housing and Shaft Assembly](docs/assets/shaft_assembly.png)
 
 ---
@@ -43,7 +43,9 @@
 | **3 Disconnected Solids (Box-on-Grid SoS)** | `3` external solids, `0` open edges | `external_solids: 3`, `watertight: true`, `floating_warn: true` | `0` seam cracks |
 | **Closed `shell` (`1.0 mm` wall, `res=144`)** | `1` solid, `1` cavity (NOT floating) | `external_solids: 1`, `internal_cavities: 1`, `floating_warn: false` | Exact cavity classification + `thin_wall_warning` |
 | **Off-Axis `polar_array` (4× `R=4, H=10 mm`)** | `2,010.6 mm³` | `1,995.4 mm³` (`0.76%` error, `0%` sector clipping) | Fixed multi-instance evaluation |
-| **Bi-Material `shaft_assembly` (Al 6061 + Steel 304)** | `0.500 mm` radial clearance | `CLEARANCE = 0.487 mm` (`13 µm` error), `185.89 g`, `tipping_stable: true` | Full `sci_handoff` SI output |
+| **Bi-Material `shaft_assembly` (Al 6061 + Steel 304)** | `0.500 mm` radial clearance | `CLEARANCE = 0.500 mm`, `185.89 g`, `tipping_stable: true` | Full `sci_handoff` SI output |
+
+The volume of a mesh is a little under the volume of the shape, because flat triangles cut across curves: a fraction of a percent when there are many cells across each detail, more when there are few. The engine measures it twice on the same grid. `volume_uncertainty_pct` says how far apart both are, a warning explains it over 2%, and over 10%, or when a piece is thinner than one cell, the request is refused with the resolution it needs. A misspelt field, a missing size or an unknown material is an error too.
 
 ---
 

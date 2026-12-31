@@ -1,4 +1,4 @@
-//! Guaranteed-watertight deterministic pure-Rust 3D mesh extraction using
+//! Watertight deterministic pure-Rust 3D mesh extraction using
 //! 6-tetrahedron Kuhn Marching Tetrahedra, exact geometric diagnostics
 //! (signed volume, surface area, center of mass, watertight manifold audit),
 //! and canonical Binary STL + Wavefront OBJ exporters.
@@ -43,7 +43,12 @@ pub struct GeometryDiagnostics {
     pub connected_components: usize,
     pub internal_cavities: usize,
     pub floating_parts_warning: bool,
+    /// Something is too thin for the grid: the volume, mass and surface are not reliable.
     pub thin_wall_warning: bool,
+    /// How far the volume of the mesh is from a second count made on the same grid.
+    pub volume_uncertainty_pct: f64,
+    /// What the reader must know before using the numbers. Empty when nothing is wrong.
+    pub warnings: Vec<String>,
     pub material_name: String,
     pub density_g_cm3: f64,
     pub estimated_mass_g: f64,
@@ -54,8 +59,17 @@ pub struct GeometryDiagnostics {
     pub assembly: Option<AssemblyReport>,
 }
 
+/// Volume (mm3), center of mass (mm) and diagonal inertia (kg m2) before rounding.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MassProps {
+    pub volume: f64,
+    pub com: Vec3,
+    pub inertia: [f64; 3],
+}
+
 #[derive(Debug, Clone)]
 pub struct ExtractedMesh {
+    pub mass_props: MassProps,
     pub triangles: Vec<Triangle>,
     pub stl_bytes: Vec<u8>,
     pub glb_bytes: Vec<u8>,
@@ -192,6 +206,41 @@ fn polygonize_tet(pts: [Vec3; 4], vals: [f64; 4], gids: [usize; 4], out: &mut Ve
     }
 }
 
+pub const MIN_RESOLUTION: usize = 20;
+pub const MAX_RESOLUTION: usize = 256;
+/// Shapes times grid points. It counts work, not seconds, so the same request always
+/// gets the same answer.
+pub(crate) const MAX_MESH_WORK: f64 = 2e9;
+
+/// Mixes the two numbers of a grid edge. The default hasher took most of the time of a mesh.
+#[derive(Default)]
+struct EdgeHasher(u64);
+
+impl std::hash::Hasher for EdgeHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 29)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.write_usize(*b as usize);
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (self.0.rotate_left(23) ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type EdgeMap = HashMap<(usize, usize), usize, std::hash::BuildHasherDefault<EdgeHasher>>;
+
+/// Seven significant digits: enough for any use, and small parts keep theirs.
+pub fn sig7(v: f64) -> f64 {
+    if v == 0.0 || !v.is_finite() {
+        return 0.0;
+    }
+    let k = 10f64.powi(6 - v.abs().log10().floor() as i32);
+    (v * k).round() / k
+}
+
 /// Extract watertight triangle mesh, binary STL, OBJ, and exact physical diagnostics.
 pub fn extract_mesh(
     root: &CompiledNode,
@@ -199,8 +248,24 @@ pub fn extract_mesh(
     resolution: usize,
     density_g_cm3: f64,
 ) -> Result<ExtractedMesh, String> {
+    extract(root, title, resolution, density_g_cm3, true, MAX_MESH_WORK)
+}
+
+/// `files` false leaves the STL, GLB and OBJ empty: the parts of an assembly only need
+/// their shape and numbers.
+pub(crate) fn extract(
+    root: &CompiledNode,
+    title: &str,
+    resolution: usize,
+    density_g_cm3: f64,
+    files: bool,
+    max_work: f64,
+) -> Result<ExtractedMesh, String> {
     let t0 = Instant::now();
-    let res = resolution.clamp(20, 144);
+    if !(MIN_RESOLUTION..=MAX_RESOLUTION).contains(&resolution) {
+        return Err(format!("resolution is {resolution}. It must be between {MIN_RESOLUTION} and {MAX_RESOLUTION}."));
+    }
+    let res = resolution;
     let span = root.bounds_max.sub(root.bounds_min);
     let max_span = span.x.max(span.y).max(span.z).max(1.0);
     let pad = max_span * 0.06 + 1.5;
@@ -208,11 +273,35 @@ pub fn extract_mesh(
     let g_min = root.bounds_min.sub(Vec3::new(pad, pad, pad));
     let g_max = root.bounds_max.add(Vec3::new(pad, pad, pad));
     let g_span = g_max.sub(g_min);
-    let step = g_span.x.max(g_span.y).max(g_span.z) / res as f64;
+    let longest = g_span.x.max(g_span.y).max(g_span.z);
+    let step = longest / res as f64;
+
+    // A piece thinner than one cell falls between the points of the grid: it loses most
+    // of its volume or vanishes, and nothing else in the result would show it.
+    let (thinnest, thin_op) = root.thinnest();
+    let res_for = |cells: f64| (cells * longest / thinnest).ceil();
+    let finer = if res < MAX_RESOLUTION && res_for(2.0) <= MAX_RESOLUTION as f64 {
+        format!("Use resolution {}", res_for(4.0).clamp(res as f64 + 1.0, MAX_RESOLUTION as f64))
+    } else {
+        format!(
+            "Even resolution {MAX_RESOLUTION} is too coarse for it: build that detail as a model of its own, or make it at least {:.2} mm",
+            2.0 * longest / MAX_RESOLUTION as f64
+        )
+    };
+    if thinnest < step {
+        return Err(format!(
+            "The thinnest piece ('{thin_op}', {thinnest:.3} mm) is smaller than one cell of the grid ({step:.3} mm), so it would vanish or lose volume. {finer}."
+        ));
+    }
 
     let nx = ((g_span.x / step).ceil() as usize).max(4) + 1;
     let ny = ((g_span.y / step).ceil() as usize).max(4) + 1;
     let nz = ((g_span.z / step).ceil() as usize).max(4) + 1;
+
+    let cost = root.cost();
+    if cost * (nx * ny * nz) as f64 > max_work {
+        return Err(format!("The scene is too heavy: {cost:.0} shapes, copies included, on {nx}x{ny}x{nz} points. Use fewer copies or a lower resolution."));
+    }
 
     // Sample SDF grid deterministically in parallel by Z slice with Simulation of Simplicity
     // (exact zeros are perturbed to +1e-9 so iso-surface never degenerates on grid vertices!)
@@ -312,7 +401,7 @@ pub fn extract_mesh(
 
     let total_tris: usize = slab_tris.iter().map(|v| v.len()).sum();
     if total_tris == 0 {
-        return Err("Scene produced an empty 3D mesh (no interior volume found).".into());
+        return Err("The model is empty: nothing is left inside. Check that the pieces of 'intersect' overlap and that 'subtract' does not remove everything.".into());
     }
     let mut triangles = Vec::with_capacity(total_tris);
     for slab in slab_tris {
@@ -320,10 +409,10 @@ pub fn extract_mesh(
     }
 
     // Deduplicate vertices by EXACT grid-edge topological key (zero float-rounding seam cracks!)
-    let mut vmap: HashMap<(usize, usize), usize> = HashMap::with_capacity(triangles.len());
+    let mut vmap = EdgeMap::with_capacity_and_hasher(triangles.len(), Default::default());
     let mut unique_verts: Vec<Vec3> = Vec::with_capacity(triangles.len() / 2);
     let mut face_indices: Vec<[usize; 3]> = Vec::with_capacity(triangles.len());
-    let mut edge_counts: HashMap<(usize, usize), usize> = HashMap::with_capacity(triangles.len() * 2);
+    let mut edge_counts = EdgeMap::with_capacity_and_hasher(triangles.len() * 2, Default::default());
 
     let mut bmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut bmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -370,8 +459,29 @@ pub fn extract_mesh(
         bmin.add(bmax).mul(0.5)
     };
 
+    // The same volume counted another way: each point adds the part of its cell that is
+    // inside. Where the grid is fine enough both agree; where it is not, they part.
+    let counted: f64 = slices.iter().flatten().map(|d| (0.5 - d / step).clamp(0.0, 1.0)).sum::<f64>() * step.powi(3);
+    let volume_uncertainty_pct = ((counted - volume_mm3).abs() / counted.max(1e-12) * 1000.0).round() / 10.0;
+
+    if volume_uncertainty_pct > 10.0 {
+        let advice = if thinnest < 4.0 * step {
+            format!("The thinnest piece is a '{thin_op}' of {thinnest:.3} mm. {finer}")
+        } else if res < MAX_RESOLUTION {
+            format!("The cuts leave walls or gaps thinner than that. Use resolution {}", (2 * res).min(MAX_RESOLUTION))
+        } else {
+            "The cuts leave walls or gaps thinner than that: leave more material".into()
+        };
+        return Err(format!(
+            "The details are too thin for this grid (cell {step:.3} mm): the volume could be off by {volume_uncertainty_pct:.0}%. {advice}."
+        ));
+    }
+
     // Exact diagonal inertia tensor (kg*m^2) about Center of Mass via signed tetrahedron integration
-    let density = density_g_cm3.clamp(0.1, 25.0);
+    if !(density_g_cm3 > 0.0 && density_g_cm3 <= 25.0) {
+        return Err(format!("density_g_cm3 is {density_g_cm3}. It must be over 0 and up to 25 (steel is 7.9)."));
+    }
+    let density = density_g_cm3;
     let rho_kg_mm3 = density * 1e-6; // 1 g/cm^3 = 1e-6 kg/mm^3
     let (mut ixx_mm5, mut iyy_mm5, mut izz_mm5) = (0.0_f64, 0.0_f64, 0.0_f64);
     for tri in &triangles {
@@ -388,12 +498,8 @@ pub fn extract_mesh(
     }
     // Convert kg*mm^2 -> kg*m^2 (1 mm^2 = 1e-6 m^2)
     let i_scale = rho_kg_mm3 * 1e-6;
-    let round_sci = |v: f64| (v.abs() * 1e9).round() / 1e9;
-    let inertia_diagonal_kg_m2 = [
-        round_sci(ixx_mm5 * i_scale),
-        round_sci(iyy_mm5 * i_scale),
-        round_sci(izz_mm5 * i_scale),
-    ];
+    let inertia = [(ixx_mm5 * i_scale).abs(), (iyy_mm5 * i_scale).abs(), (izz_mm5 * i_scale).abs()];
+    let mass_props = MassProps { volume: volume_mm3, com, inertia };
 
     let open_boundary_edges = edge_counts.values().filter(|&&c| c % 2 != 0).count();
     let watertight = open_boundary_edges == 0;
@@ -402,17 +508,31 @@ pub fn extract_mesh(
     // Positive volume = external solid body; Negative volume = internal hollow cavity (e.g. inside `shell`).
     let (external_solids, internal_cavities) = classify_components(unique_verts.len(), &face_indices, &triangles);
     let floating_parts_warning = external_solids > 1;
-    let thin_wall_warning = root.min_shell_thickness().map(|t| t < step * 1.5).unwrap_or(false);
+    let thin_wall_warning = thinnest < step * 1.5 || volume_uncertainty_pct > 2.0;
+    let mut warnings = Vec::new();
+    if thin_wall_warning {
+        warnings.push(format!(
+            "Thin details for this grid (cell {step:.2} mm, thinnest piece {thinnest:.2} mm): volume, mass and surface can be off by up to {:.0}%. Raise resolution (now {res}, up to {MAX_RESOLUTION}).",
+            volume_uncertainty_pct.max(1.0)
+        ));
+    }
+    if external_solids > 1 {
+        warnings.push(format!("The model is {external_solids} separate solids that do not touch."));
+    }
+    if open_boundary_edges > 0 {
+        warnings.push(format!("The mesh is not closed: {open_boundary_edges} open edges."));
+    }
 
     // Encode canonical Binary STL (80-byte header + u32 count + 50 bytes/triangle)
-    let mut stl = Vec::with_capacity(84 + triangles.len() * 50);
+    let in_files: &[Triangle] = if files { &triangles } else { &[] };
+    let mut stl = Vec::with_capacity(84 + in_files.len() * 50);
     let mut header = [0u8; 80];
     let tag = b"CGRM-3D deterministic float64 watertight binary STL";
     header[..tag.len()].copy_from_slice(tag);
     stl.extend_from_slice(&header);
     stl.extend_from_slice(&(triangles.len() as u32).to_le_bytes());
 
-    for tri in &triangles {
+    for tri in in_files {
         for v in [tri.normal, tri.v0, tri.v1, tri.v2] {
             stl.extend_from_slice(&(v.x as f32).to_le_bytes());
             stl.extend_from_slice(&(v.y as f32).to_le_bytes());
@@ -426,15 +546,16 @@ pub fn extract_mesh(
     let stl_sha256 = format!("{:x}", hasher.finalize());
 
     // Encode canonical colored Binary glTF 2.0 (.GLB) with per-vertex POSITION, NORMAL, COLOR_0
-    let glb_bytes = encode_colored_glb(root, &triangles, bmin, bmax);
+    let glb_bytes = if files { encode_colored_glb(root, &triangles, bmin, bmax) } else { Vec::new() };
 
     // Build clean Wavefront OBJ text
-    let mut obj = String::with_capacity(unique_verts.len() * 34 + face_indices.len() * 24);
+    let (obj_verts, obj_faces) = if files { (&unique_verts[..], &face_indices[..]) } else { (&[][..], &[][..]) };
+    let mut obj = String::with_capacity(obj_verts.len() * 34 + obj_faces.len() * 24);
     obj.push_str("# CGRM-3D Deterministic Parametric Mesh (units: mm)\n");
-    for v in &unique_verts {
+    for v in obj_verts {
         obj.push_str(&format!("v {:.5} {:.5} {:.5}\n", v.x, v.y, v.z));
     }
-    for f in &face_indices {
+    for f in obj_faces {
         obj.push_str(&format!("f {} {} {}\n", f[0] + 1, f[1] + 1, f[2] + 1));
     }
 
@@ -448,23 +569,25 @@ pub fn extract_mesh(
         voxel_size_mm: (step * 1000.0).round() / 1000.0,
         triangles: triangles.len(),
         vertices: unique_verts.len(),
-        volume_mm3: round2(volume_mm3),
-        volume_cm3: (volume_cm3 * 1000.0).round() / 1000.0,
-        surface_area_mm2: round2(surface_area),
+        volume_mm3: sig7(volume_mm3),
+        volume_cm3: sig7(volume_cm3),
+        surface_area_mm2: sig7(surface_area),
         bbox_min_mm: [round2(bmin.x), round2(bmin.y), round2(bmin.z)],
         bbox_max_mm: [round2(bmax.x), round2(bmax.y), round2(bmax.z)],
         dimensions_mm: [round2(dims.x), round2(dims.y), round2(dims.z)],
         center_of_mass_mm: [round2(com.x), round2(com.y), round2(com.z)],
-        inertia_diagonal_kg_m2,
+        inertia_diagonal_kg_m2: inertia.map(sig7),
         watertight,
         open_boundary_edges,
         connected_components: external_solids,
         internal_cavities,
         floating_parts_warning,
         thin_wall_warning,
+        volume_uncertainty_pct,
+        warnings,
         material_name: "custom".into(),
         density_g_cm3: density,
-        estimated_mass_g: round2(volume_cm3 * density),
+        estimated_mass_g: sig7(volume_cm3 * density),
         stl_sha256,
         mesh_ms: round2(mesh_ms),
         render_ms: 0.0,
@@ -472,6 +595,7 @@ pub fn extract_mesh(
     };
 
     Ok(ExtractedMesh {
+        mass_props,
         triangles,
         stl_bytes: stl,
         glb_bytes,
@@ -572,7 +696,7 @@ fn encode_colored_glb(root: &CompiledNode, triangles: &[Triangle], bmin: Vec3, b
     }
 
     let json_val = serde_json::json!({
-        "asset": { "version": "2.0", "generator": "CGRM-3D v0.1.0" },
+        "asset": { "version": "2.0", "generator": concat!("CGRM-3D v", env!("CARGO_PKG_VERSION")) },
         "scene": 0,
         "scenes": [{ "nodes": [0] }],
         "nodes": [{ "mesh": 0, "name": "CGRM_3D_Model" }],

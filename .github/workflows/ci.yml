@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      # The built program, not only the library. The hashes are printed so that Linux and
+      # Windows can be compared: each one brings its own sin and cos.
+      - name: Build every preset twice
+        run: |
+          mkdir -p renders
+          for p in $(./target/release/cgrm-3d list-presets); do
+            for n in 1 2; do
+              ./target/release/cgrm-3d preset "$p" --stl "renders/$p-$n.stl" --png "renders/$p.png" > "renders/$p-$n.json"
+            done
+            cmp "renders/$p-1.stl" "renders/$p-2.stl"
+            grep -q '"watertight": true' "renders/$p-1.json"
+            echo "$p $(grep -E '"(stl_sha256|volume_mm3|mesh_ms|render_ms)"' "renders/$p-1.json" | tr -d '\n')"
+          done
+      - name: Build every example
+        run: |
+          for f in examples/*.json; do
+            echo "== $f"
+            ./target/release/cgrm-3d build --in "$f" | grep '"watertight": true'
+          done
+          if printf '{"root":{"op":"sphere","diameter":5}}' | ./target/release/cgrm-3d build --stdin; then exit 1; fi
