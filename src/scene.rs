@@ -8,6 +8,8 @@ use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
 
+use crate::measure::{overlap, Local};
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Vec3 {
     pub x: f64,
@@ -89,9 +91,9 @@ pub struct Scene3DSpec {
     /// Optional named engineering material (e.g. "aluminum_6061", "steel_304", "pla", "copper")
     #[serde(default)]
     pub material: Option<String>,
-    /// Material density in g/cm^3 for mass estimate (default 1.24 = PLA; overridden by named material)
-    #[serde(default = "def_density")]
-    pub density_g_cm3: f64,
+    /// Material density in g/cm^3, instead of a named material (1.24, that of PLA, when neither is given)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density_g_cm3: Option<f64>,
     /// Single-part root node (standard CAD mode). Omit when using `parts` multi-part assembly mode.
     #[serde(default)]
     pub root: Option<NodeSpec>,
@@ -102,7 +104,6 @@ pub struct Scene3DSpec {
 
 fn def_title() -> String { "CGRM-3D Parametric Model".into() }
 fn def_res() -> usize { 76 }
-fn def_density() -> f64 { 1.24 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -346,10 +347,20 @@ fn only_uses(spec: &NodeSpec, op: &str, uses: &[&str]) -> Result<(), String> {
         ("thickness", spec.thickness.is_some()),
         ("children", !spec.children.is_empty()),
     ];
-    match given.iter().find(|(name, there)| *there && !uses.contains(name)) {
-        Some((name, _)) => Err(format!("'{op}' does not use {name}. It uses: {}.", uses.join(", "))),
-        None => Ok(()),
+    if let Some((name, _)) = given.iter().find(|(name, there)| *there && !uses.contains(name)) {
+        return Err(format!("'{op}' does not use {name}. It uses: {}.", uses.join(", ")));
     }
+    if !spec.centered && op != "linear_array" {
+        return Err(format!("'{op}' is always centred on its translate: centered is only for linear_array. Move it with translate."));
+    }
+    // Two names of the same measure: only the first was read.
+    for (long, short) in [("radius_bottom", "radius"), ("major_radius", "radius"), ("array_radius", "radius")] {
+        let there = |name: &str| given.iter().any(|(n, there)| n == &name && *there);
+        if uses.contains(&long) && there(long) && there(short) {
+            return Err(format!("'{op}' got both {long} and {short}, which are the same measure. Give only {long}."));
+        }
+    }
+    Ok(())
 }
 
 pub fn compile_node(spec: &NodeSpec, depth: usize) -> Result<CompiledNode, String> {
@@ -673,6 +684,24 @@ fn smax_inter(d1: f64, c1: [f64; 3], d2: f64, c2: [f64; 3], k: f64) -> (f64, [f6
 
 const DEFAULT_COLOR: [f64; 3] = [0.28, 0.72, 0.88]; // Technical anodized cyan-steel
 
+/// The point as one copy of a polar array sees it.
+#[inline]
+fn polar_local(p: Vec3, axis: u8, radius: f64, (ca, sa): (f64, f64)) -> Vec3 {
+    let (u, v, w) = match axis {
+        0 => (p.y, p.z, p.x),
+        2 => (p.x, p.y, p.z),
+        _ => (p.x, p.z, p.y),
+    };
+    // Inverse-rotate (u, v) by the angle of the copy, then shift by -radius along local U
+    let ru = u * ca + v * sa - radius;
+    let rv = -u * sa + v * ca;
+    match axis {
+        0 => Vec3::new(w, ru, rv),
+        2 => Vec3::new(ru, rv, w),
+        _ => Vec3::new(ru, w, rv),
+    }
+}
+
 impl CompiledNode {
     /// Evaluate signed distance (mm) and surface RGB color `[0..1]`.
     #[inline]
@@ -781,25 +810,12 @@ impl CompiledNode {
                 (d, c)
             }
             NodeKind::PolarArray { radius, axis, cos_sin, child } => {
-                let (u, v, w) = match axis {
-                    0 => (p.y, p.z, p.x),
-                    2 => (p.x, p.y, p.z),
-                    _ => (p.x, p.z, p.y),
-                };
                 // Every copy is evaluated: folding space into one sector would cut off
                 // any piece that crosses into its neighbour's.
                 let mut best_d = f64::INFINITY;
                 let mut best_c = col;
-                for &(ca, sa) in cos_sin {
-                    // Inverse-rotate (u, v) by -angle_k, then shift by -radius along local U
-                    let ru = u * ca + v * sa - radius;
-                    let rv = -u * sa + v * ca;
-                    let q = match axis {
-                        0 => Vec3::new(w, ru, rv),
-                        2 => Vec3::new(ru, rv, w),
-                        _ => Vec3::new(ru, w, rv),
-                    };
-                    let (d2, c2) = child.eval(q, col);
+                for &cs in cos_sin {
+                    let (d2, c2) = child.eval(polar_local(p, *axis, *radius, cs), col);
                     if d2 < best_d {
                         best_d = d2;
                         best_c = c2;
@@ -870,6 +886,134 @@ impl CompiledNode {
             }
         };
         (d * self.scale, name)
+    }
+
+    fn name(&self) -> &'static str {
+        match &self.kind {
+            NodeKind::Box { .. } => "box",
+            NodeKind::Sphere { .. } => "sphere",
+            NodeKind::Cylinder { .. } => "cylinder",
+            NodeKind::Cone { .. } => "cone",
+            NodeKind::Torus { .. } => "torus",
+            NodeKind::Capsule { .. } => "capsule",
+            NodeKind::HexPrism { .. } => "hex_prism",
+            NodeKind::Strut { .. } => "strut",
+            NodeKind::Union { .. } => "union",
+            NodeKind::Subtract { .. } => "subtract",
+            NodeKind::Intersect { .. } => "intersect",
+            NodeKind::PolarArray { .. } => "polar_array",
+            NodeKind::LinearArray { .. } => "linear_array",
+            NodeKind::Mirror { .. } => "mirror",
+            NodeKind::Shell { .. } => "shell",
+        }
+    }
+
+    /// What of the node matters inside a ball, for a scene of thousands of pieces to cost
+    /// there what a few cost. Nearer than `3 * r` the distance is the same as before.
+    fn prune(&self, center: Vec3, r: f64) -> Option<CompiledNode> {
+        let gap = |lo: Vec3, hi: Vec3, c: Vec3| lo.sub(c).max_comp(c.sub(hi)).max_comp(Vec3::default()).len();
+        if gap(self.bounds_min, self.bounds_max, center) >= 4.0 * r {
+            return None;
+        }
+        let mut p = center.sub(self.translate);
+        if self.has_rot {
+            p = mat_mul_vec(&self.rot_inv, p);
+        }
+        p = p.mul(1.0 / self.scale);
+        let r = r / self.scale;
+        // A blend reaches farther than the pieces it joins.
+        let kept = |list: &[CompiledNode], k: f64| -> Vec<CompiledNode> { list.iter().filter_map(|c| c.prune(p, r + 0.25 * k)).collect() };
+        let kind = match &self.kind {
+            NodeKind::Union { smooth_k, children } => {
+                let children = kept(children, *smooth_k);
+                if children.is_empty() {
+                    return None;
+                }
+                NodeKind::Union { smooth_k: *smooth_k, children }
+            }
+            NodeKind::Subtract { smooth_k, children } => {
+                let mut list = vec![children[0].prune(p, r + 0.25 * smooth_k)?];
+                list.extend(kept(&children[1..], *smooth_k));
+                NodeKind::Subtract { smooth_k: *smooth_k, children: list }
+            }
+            NodeKind::LinearArray { offsets, child } => {
+                let offsets: Vec<Vec3> = offsets.iter().copied().filter(|o| gap(child.bounds_min, child.bounds_max, p.sub(*o)) < 4.0 * r).collect();
+                if offsets.is_empty() {
+                    return None;
+                }
+                // One copy left: look inside it as well.
+                match offsets[..] {
+                    [only] => {
+                        let child = Box::new(child.prune(p.sub(only), r)?);
+                        NodeKind::LinearArray { offsets, child }
+                    }
+                    _ => NodeKind::LinearArray { offsets, child: child.clone() },
+                }
+            }
+            NodeKind::PolarArray { radius, axis, cos_sin, child } => {
+                let cos_sin: Vec<(f64, f64)> =
+                    cos_sin.iter().copied().filter(|cs| gap(child.bounds_min, child.bounds_max, polar_local(p, *axis, *radius, *cs)) < 4.0 * r).collect();
+                match cos_sin[..] {
+                    [] => return None,
+                    [only] => {
+                        let child = Box::new(child.prune(polar_local(p, *axis, *radius, only), r)?);
+                        NodeKind::PolarArray { radius: *radius, axis: *axis, cos_sin, child }
+                    }
+                    _ => NodeKind::PolarArray { radius: *radius, axis: *axis, cos_sin, child: child.clone() },
+                }
+            }
+            other => other.clone(),
+        };
+        Some(CompiledNode { kind, ..self.shell_of() })
+    }
+
+    /// The same place, turn, scale and color, with nothing inside.
+    fn shell_of(&self) -> CompiledNode {
+        CompiledNode {
+            kind: NodeKind::Sphere { r: 0.0 },
+            translate: self.translate,
+            rot_inv: self.rot_inv,
+            has_rot: self.has_rot,
+            scale: self.scale,
+            color: self.color,
+            bounds_min: self.bounds_min,
+            bounds_max: self.bounds_max,
+        }
+    }
+
+    /// The node seen from inside a ball, as `measure` asks for it.
+    pub fn near(&self, center: Vec3, r: f64) -> Option<Local<impl Fn(Vec3) -> f64>> {
+        let node = self.prune(center, r)?;
+        let cost = node.cost();
+        Some(Local { dist: move |p: Vec3| node.eval_dist(p).min(3.0 * r), cost })
+    }
+
+    /// Cutters that remove nothing. A hole placed off the piece used to give a solid
+    /// block, and nothing in the report said that the hole was not there.
+    pub fn idle_cutters(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        let children: Vec<&CompiledNode> = match &self.kind {
+            NodeKind::Union { children, .. } | NodeKind::Subtract { children, .. } | NodeKind::Intersect { children, .. } => children.iter().collect(),
+            NodeKind::PolarArray { child, .. } | NodeKind::LinearArray { child, .. } | NodeKind::Mirror { child, .. } | NodeKind::Shell { child, .. } => vec![child],
+            _ => Vec::new(),
+        };
+        if let NodeKind::Subtract { children, .. } = &self.kind {
+            let base = &children[0];
+            for (i, cutter) in children.iter().enumerate().skip(1) {
+                let (lo, hi) = (base.bounds_min.max_comp(cutter.bounds_min), base.bounds_max.min_comp(cutter.bounds_max));
+                if !overlap(&|p| base.eval_dist(p), &|p| cutter.eval_dist(p), lo, hi, (2e7 / (base.cost() + cutter.cost())).min(2e5)) {
+                    let c = cutter.bounds_min.add(cutter.bounds_max).mul(0.5);
+                    found.push(format!(
+                        "'subtract' removes nothing with its piece {} ('{}', centred at {:.1}, {:.1}, {:.1}): it does not reach the '{}'. Check its translate and size.",
+                        i + 1, cutter.name(), c.x, c.y, c.z, base.name()
+                    ));
+                }
+            }
+        }
+        for child in children {
+            found.extend(child.idle_cutters());
+        }
+        found
     }
 
     /// Shapes evaluated for each point of space, copies included.

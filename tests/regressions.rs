@@ -179,3 +179,84 @@ fn too_many_copies_end_in_an_error_and_not_in_a_wait() {
     }
     rejects(&node, "too heavy");
 }
+
+/// Second round. The numbers came from the mesh, which cuts edges and tips short.
+#[test]
+fn volume_and_size_are_those_of_the_shape() {
+    let cases = [
+        (r#"{"op":"box","size":[30,16,84]}"#, 40_320.0, [30.0, 16.0, 84.0]),
+        (r#"{"op":"box","size":[100,2,100]}"#, 20_000.0, [100.0, 2.0, 100.0]),
+        (r#"{"op":"cone","radius_bottom":10,"radius_top":0,"height":65}"#, PI * 6500.0 / 3.0, [20.0, 65.0, 20.0]),
+        (r#"{"op":"cone","radius_bottom":5,"height":100}"#, PI * 2500.0 / 3.0, [10.0, 100.0, 10.0]),
+        (r#"{"op":"torus","major_radius":30,"minor_radius":6}"#, 2.0 * PI * PI * 30.0 * 36.0, [72.0, 12.0, 72.0]),
+        (r#"{"op":"box","size":[40,10,25],"rotate_deg":[33,21,57]}"#, 10_000.0, [41.82, 38.64, 38.99]),
+        (r#"{"op":"subtract","children":[{"op":"cylinder","radius":20,"height":50},{"op":"cylinder","radius":17,"height":60}]}"#, PI * 111.0 * 50.0, [40.0, 50.0, 40.0]),
+        (r#"{"op":"union","children":[{"op":"box","size":[60,6,6]},{"op":"box","size":[6,60,6]}]}"#, 4104.0, [60.0, 60.0, 6.0]),
+        (r#"{"op":"polar_array","count":7,"array_radius":30,"children":[{"op":"sphere","radius":5}]}"#, 7.0 * 4.0 / 3.0 * PI * 125.0, [67.05, 10.0, 68.5]),
+    ];
+    for (node, volume, dims) in cases {
+        let d = root(node);
+        let off = 100.0 * (d.volume_mm3 / volume - 1.0).abs();
+        assert!(off < 0.02 && off <= d.volume_uncertainty_pct, "{node}: {} mm3, expected {volume}, margin {}%", d.volume_mm3, d.volume_uncertainty_pct);
+        for i in [1, 0, 2] {
+            let slack = if node.contains("polar") && i != 1 { 0.5 } else { 0.011 };
+            assert!((d.dimensions_mm[i] - dims[i]).abs() < slack, "{node}: {:?}, expected {dims:?}", d.dimensions_mm);
+        }
+    }
+    // The files do lose the tip, and that is said.
+    let cone = root(cases[2].0);
+    assert!(cone.warnings.iter().any(|w| w.contains("tip")), "{:?}", cone.warnings);
+}
+
+#[test]
+fn many_copies_are_measured_near_and_not_all_at_once() {
+    let holes = r#"{"op":"subtract","children":[{"op":"box","size":[100,8,100]},{"op":"linear_array","count":8,"step":[12,0,0],"children":[{"op":"linear_array","count":8,"step":[0,0,12],"children":[{"op":"cylinder","radius":4,"height":20}]}]}]}"#;
+    let d = root(holes);
+    let want = 80_000.0 - 64.0 * PI * 16.0 * 8.0;
+    assert!((d.volume_mm3 / want - 1.0).abs() < 1e-3, "{} against {want}", d.volume_mm3);
+}
+
+#[test]
+fn a_cutter_that_cuts_nothing_is_said() {
+    let plate = |hole: &str| format!(r#"{{"op":"subtract","children":[{{"op":"box","size":[60,5,40]}},{{"op":"cylinder","radius":4,"height":20{hole}}}]}}"#);
+    let said = |d: &GeometryDiagnostics| d.warnings.iter().any(|w| w.contains("removes nothing"));
+    assert!(!said(&root(&plate(""))));
+    let missed = root(&plate(r#","translate":[0,0,40]"#));
+    assert!(said(&missed), "{:?}", missed.warnings);
+    let inside = format!(r#"{{"op":"linear_array","count":2,"step":[80,0,0],"children":[{}]}}"#, plate(r#","translate":[0,30,0]"#));
+    assert!(said(&root(&inside)));
+}
+
+#[test]
+fn a_measure_given_twice_or_not_used_is_an_error() {
+    rejects(r#"{"op":"cylinder","radius":5,"height":20,"centered":false}"#, "centred");
+    rejects(r#"{"op":"cone","radius":9,"radius_bottom":5,"height":10}"#, "both");
+    rejects(r#"{"op":"torus","radius":9,"major_radius":20,"minor_radius":4}"#, "both");
+    rejects(r#"{"op":"polar_array","count":6,"radius":3,"array_radius":20,"children":[{"op":"sphere","radius":3}]}"#, "both");
+    let twins = r#"{"material":"pla","parts":[{"name":"leg","root":{"op":"sphere","radius":5}},{"name":"leg","root":{"op":"sphere","radius":5,"translate":[20,0,0]}}]}"#;
+    assert!(ask(twins).map(|d| d.volume_mm3).unwrap_err().contains("leg"));
+    // 1.24 was also the value that meant "not given".
+    let cube = |extra: &str| ask(&format!(r#"{{{extra}"root":{{"op":"box","size":[10,10,10]}}}}"#));
+    assert!(cube(r#""material":"aluminum","density_g_cm3":1.24,"#).is_err());
+    assert!(cube(r#""density_g_cm3":1.24,"#).unwrap().warnings.is_empty());
+    assert_eq!(cube("").unwrap().warnings.len(), 1);
+}
+
+#[test]
+fn shared_space_is_measured_like_a_solid() {
+    let ball = |x: i32| format!(r#"{{"op":"sphere","radius":10,"translate":[{x},0,0]}}"#);
+    near(pair(&ball(0), &ball(15)).interference_mm3, PI / 12.0 * 25.0 * 55.0, 1e-3);
+    let block = |x: i32| format!(r#"{{"op":"box","size":[20,20,20],"translate":[{x},0,0]}}"#);
+    near(pair(&block(0), &block(15)).interference_mm3, 2000.0, 1e-3);
+}
+
+#[test]
+fn one_part_also_hands_over_si_quantities() {
+    let d = root(r#"{"op":"box","size":[100,100,100],"translate":[50,0,0]}"#);
+    let si = |name: &str| (d.sci_handoff[name].value, d.sci_handoff[name].unit.as_str());
+    near(si("mass").0, 1.24, 1e-4);
+    near(si("volume").0, 1e-3, 1e-4);
+    near(si("center_of_mass_x").0, 0.05, 1e-4);
+    near(si("inertia_xx").0, 1.24 * 0.02 / 12.0, 1e-3);
+    assert_eq!((si("mass").1, si("volume").1, si("inertia_xx").1), ("kg", "m^3", "kg*m^2"));
+}

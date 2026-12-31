@@ -10,7 +10,10 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::assembly::AssemblyReport;
+use std::collections::BTreeMap;
+
+use crate::assembly::{AssemblyReport, SciQuantity};
+use crate::measure::{extent, measure};
 use crate::scene::{CompiledNode, Vec3};
 
 #[derive(Debug, Clone)]
@@ -43,10 +46,13 @@ pub struct GeometryDiagnostics {
     pub connected_components: usize,
     pub internal_cavities: usize,
     pub floating_parts_warning: bool,
-    /// Something is too thin for the grid: the volume, mass and surface are not reliable.
+    /// Something is too thin for the grid: the files are a rough copy of the shape. The
+    /// numbers of this report come from the shape itself.
     pub thin_wall_warning: bool,
-    /// How far the volume of the mesh is from a second count made on the same grid.
+    /// How far `volume_mm3`, and so the mass, can be from the true one.
     pub volume_uncertainty_pct: f64,
+    /// How much volume the mesh of the files has lost (negative) or gained.
+    pub mesh_volume_error_pct: f64,
     /// What the reader must know before using the numbers. Empty when nothing is wrong.
     pub warnings: Vec<String>,
     pub material_name: String,
@@ -55,6 +61,10 @@ pub struct GeometryDiagnostics {
     pub stl_sha256: String,
     pub mesh_ms: f64,
     pub render_ms: f64,
+    /// SI quantities of a single part, ready for the core `CGRM` engine. Those of an
+    /// assembly are inside `assembly`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sci_handoff: BTreeMap<String, SciQuantity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assembly: Option<AssemblyReport>,
 }
@@ -417,8 +427,6 @@ pub(crate) fn extract(
     let mut bmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut bmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     let mut signed_vol6 = 0.0_f64;
-    let mut com_num = Vec3::default();
-    let mut surface_area = 0.0_f64;
 
     for tri in &triangles {
         let mut idx = [0usize; 3];
@@ -443,28 +451,26 @@ pub(crate) fn extract(
             *edge_counts.entry(e).or_insert(0) += 1;
         }
 
-        // Exact signed tetrahedron volume (v0 . (v1 x v2)) / 6 and center of mass
-        let v6 = tri.v0.dot(tri.v1.cross(tri.v2));
-        signed_vol6 += v6;
-        let centroid = tri.v0.add(tri.v1).add(tri.v2).mul(0.25);
-        com_num = com_num.add(centroid.mul(v6));
-        surface_area += 0.5 * tri.v1.sub(tri.v0).cross(tri.v2.sub(tri.v0)).len();
+        signed_vol6 += tri.v0.dot(tri.v1.cross(tri.v2));
     }
 
-    let volume_mm3 = (signed_vol6 / 6.0).abs();
+    // The numbers are those of the shape and not of its mesh, which cuts every edge a
+    // little short: a block weighed 0.4% too little, and a cone lost its tip.
+    let shape = |p: Vec3| root.eval_dist(p);
+    let exact = measure(&|c, r| root.near(c, r), root.bounds_min, root.bounds_max, 0.1 * max_work);
+    let volume_mm3 = exact.volume;
+    if volume_mm3 <= 0.0 {
+        return Err("The model is empty: nothing is left inside.".into());
+    }
     let volume_cm3 = volume_mm3 / 1000.0;
-    let com = if signed_vol6.abs() > 1e-9 {
-        com_num.mul(1.0 / signed_vol6)
-    } else {
-        bmin.add(bmax).mul(0.5)
-    };
+    let com = exact.com;
+    let surface_area = exact.area;
+    let (box_min, box_max) = extent(&shape, root.bounds_min, root.bounds_max, (0.02 * max_work / cost).min(1e6)).unwrap_or((bmin, bmax));
+    let pct = |v: f64| 100.0 * v / volume_mm3;
+    let volume_uncertainty_pct = (pct(exact.margin).max(1e-4) * 1e4).ceil() / 1e4;
+    let mesh_volume_error_pct = (pct((signed_vol6 / 6.0).abs() - volume_mm3) * 100.0).round() / 100.0;
 
-    // The same volume counted another way: each point adds the part of its cell that is
-    // inside. Where the grid is fine enough both agree; where it is not, they part.
-    let counted: f64 = slices.iter().flatten().map(|d| (0.5 - d / step).clamp(0.0, 1.0)).sum::<f64>() * step.powi(3);
-    let volume_uncertainty_pct = ((counted - volume_mm3).abs() / counted.max(1e-12) * 1000.0).round() / 10.0;
-
-    if volume_uncertainty_pct > 10.0 {
+    if mesh_volume_error_pct.abs() > 10.0 {
         let advice = if thinnest < 4.0 * step {
             format!("The thinnest piece is a '{thin_op}' of {thinnest:.3} mm. {finer}")
         } else if res < MAX_RESOLUTION {
@@ -473,32 +479,21 @@ pub(crate) fn extract(
             "The cuts leave walls or gaps thinner than that: leave more material".into()
         };
         return Err(format!(
-            "The details are too thin for this grid (cell {step:.3} mm): the volume could be off by {volume_uncertainty_pct:.0}%. {advice}."
+            "The details are too thin for this grid (cell {step:.3} mm): the mesh would be off by {:.0}% of its volume. {advice}.",
+            mesh_volume_error_pct.abs()
         ));
     }
 
-    // Exact diagonal inertia tensor (kg*m^2) about Center of Mass via signed tetrahedron integration
+    // Diagonal inertia tensor (kg*m^2) about the center of mass
     if !(density_g_cm3 > 0.0 && density_g_cm3 <= 25.0) {
         return Err(format!("density_g_cm3 is {density_g_cm3}. It must be over 0 and up to 25 (steel is 7.9)."));
     }
     let density = density_g_cm3;
     let rho_kg_mm3 = density * 1e-6; // 1 g/cm^3 = 1e-6 kg/mm^3
-    let (mut ixx_mm5, mut iyy_mm5, mut izz_mm5) = (0.0_f64, 0.0_f64, 0.0_f64);
-    for tri in &triangles {
-        let p0 = tri.v0.sub(com);
-        let p1 = tri.v1.sub(com);
-        let p2 = tri.v2.sub(com);
-        let dv = p0.dot(p1.cross(p2)) / 6.0;
-        let sx2 = p0.x * p0.x + p1.x * p1.x + p2.x * p2.x + p0.x * p1.x + p1.x * p2.x + p2.x * p0.x;
-        let sy2 = p0.y * p0.y + p1.y * p1.y + p2.y * p2.y + p0.y * p1.y + p1.y * p2.y + p2.y * p0.y;
-        let sz2 = p0.z * p0.z + p1.z * p1.z + p2.z * p2.z + p0.z * p1.z + p1.z * p2.z + p2.z * p0.z;
-        ixx_mm5 += dv * (sy2 + sz2) / 10.0;
-        iyy_mm5 += dv * (sx2 + sz2) / 10.0;
-        izz_mm5 += dv * (sx2 + sy2) / 10.0;
-    }
+    let [sx2, sy2, sz2] = exact.second;
     // Convert kg*mm^2 -> kg*m^2 (1 mm^2 = 1e-6 m^2)
     let i_scale = rho_kg_mm3 * 1e-6;
-    let inertia = [(ixx_mm5 * i_scale).abs(), (iyy_mm5 * i_scale).abs(), (izz_mm5 * i_scale).abs()];
+    let inertia = [(sy2 + sz2) * i_scale, (sx2 + sz2) * i_scale, (sx2 + sy2) * i_scale];
     let mass_props = MassProps { volume: volume_mm3, com, inertia };
 
     let open_boundary_edges = edge_counts.values().filter(|&&c| c % 2 != 0).count();
@@ -508,14 +503,25 @@ pub(crate) fn extract(
     // Positive volume = external solid body; Negative volume = internal hollow cavity (e.g. inside `shell`).
     let (external_solids, internal_cavities) = classify_components(unique_verts.len(), &face_indices, &triangles);
     let floating_parts_warning = external_solids > 1;
-    let thin_wall_warning = thinnest < step * 1.5 || volume_uncertainty_pct > 2.0;
+    let thin_wall_warning = thinnest < step * 1.5 || mesh_volume_error_pct.abs() > 2.0;
     let mut warnings = Vec::new();
+    let raise = if res < MAX_RESOLUTION { format!("Raise resolution (now {res}, up to {MAX_RESOLUTION})") } else { "This is already the finest resolution: build the detail as a model of its own".into() };
     if thin_wall_warning {
         warnings.push(format!(
-            "Thin details for this grid (cell {step:.2} mm, thinnest piece {thinnest:.2} mm): volume, mass and surface can be off by up to {:.0}%. Raise resolution (now {res}, up to {MAX_RESOLUTION}).",
-            volume_uncertainty_pct.max(1.0)
+            "The files (STL, GLB, OBJ) are rough here (cell {step:.2} mm, thinnest piece {thinnest:.2} mm): their volume is {:.1}% off. The numbers of this report are those of the exact shape. {raise}.",
+            mesh_volume_error_pct.abs()
         ));
     }
+    let (full_dims, mesh_dims) = (box_max.sub(box_min), bmax.sub(bmin));
+    for (axis, full, got) in [("x", full_dims.x, mesh_dims.x), ("y", full_dims.y, mesh_dims.y), ("z", full_dims.z, mesh_dims.z)] {
+        if full - got > (0.01 * full).max(0.05) {
+            warnings.push(format!("The files cut a corner or a tip short: they measure {got:.2} mm along {axis}, and the shape {full:.2} mm. {raise}."));
+        }
+    }
+    if volume_uncertainty_pct > 0.5 {
+        warnings.push(format!("The scene is heavy, so volume and mass were measured to within {volume_uncertainty_pct:.1}%."));
+    }
+    warnings.extend(root.idle_cutters());
     if external_solids > 1 {
         warnings.push(format!("The model is {external_solids} separate solids that do not touch."));
     }
@@ -559,7 +565,7 @@ pub(crate) fn extract(
         obj.push_str(&format!("f {} {} {}\n", f[0] + 1, f[1] + 1, f[2] + 1));
     }
 
-    let dims = bmax.sub(bmin);
+    let dims = full_dims;
     let round2 = |v: f64| (v * 100.0).round() / 100.0;
     let mesh_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -572,8 +578,8 @@ pub(crate) fn extract(
         volume_mm3: sig7(volume_mm3),
         volume_cm3: sig7(volume_cm3),
         surface_area_mm2: sig7(surface_area),
-        bbox_min_mm: [round2(bmin.x), round2(bmin.y), round2(bmin.z)],
-        bbox_max_mm: [round2(bmax.x), round2(bmax.y), round2(bmax.z)],
+        bbox_min_mm: [round2(box_min.x), round2(box_min.y), round2(box_min.z)],
+        bbox_max_mm: [round2(box_max.x), round2(box_max.y), round2(box_max.z)],
         dimensions_mm: [round2(dims.x), round2(dims.y), round2(dims.z)],
         center_of_mass_mm: [round2(com.x), round2(com.y), round2(com.z)],
         inertia_diagonal_kg_m2: inertia.map(sig7),
@@ -584,6 +590,7 @@ pub(crate) fn extract(
         floating_parts_warning,
         thin_wall_warning,
         volume_uncertainty_pct,
+        mesh_volume_error_pct,
         warnings,
         material_name: "custom".into(),
         density_g_cm3: density,
@@ -591,6 +598,7 @@ pub(crate) fn extract(
         stl_sha256,
         mesh_ms: round2(mesh_ms),
         render_ms: 0.0,
+        sci_handoff: BTreeMap::new(),
         assembly: None,
     };
 
