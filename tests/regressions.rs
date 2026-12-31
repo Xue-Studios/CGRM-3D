@@ -260,3 +260,20 @@ fn one_part_also_hands_over_si_quantities() {
     near(si("inertia_xx").0, 1.24 * 0.02 / 12.0, 1e-3);
     assert_eq!((si("mass").1, si("volume").1, si("inertia_xx").1), ("kg", "m^3", "kg*m^2"));
 }
+
+#[test]
+fn the_resolution_that_an_error_asks_for_is_enough() {
+    let asked = |node: &str, from: usize| {
+        let spec = |res: usize| format!(r#"{{"material":"aluminum_6061","resolution":{res},"root":{node}}}"#);
+        let error = ask(&spec(from)).map(|d| d.volume_mm3).expect_err(node);
+        let number = error.split("Use resolution ").nth(1).unwrap_or_else(|| panic!("{error}"));
+        let res: usize = number.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap();
+        ask(&spec(res)).unwrap_or_else(|e| panic!("{node} at {res}: {e}"));
+    };
+    // The cut leaves walls thinner than any of the pieces
+    asked(r#"{"op":"subtract","children":[{"op":"cylinder","radius":37,"height":7.2},{"op":"cylinder","radius":34.1,"height":8.2}]}"#, 40);
+    asked(r#"{"op":"subtract","children":[{"op":"cylinder","radius":38,"height":5.3},{"op":"cylinder","radius":36.1,"height":6.3}]}"#, 24);
+    asked(r#"{"op":"subtract","children":[{"op":"box","size":[180,8,111]},{"op":"box","size":[174.8,9,105.8]}]}"#, 24);
+    // A plain frame needs no higher resolution than the usual one
+    root(r#"{"op":"subtract","children":[{"op":"box","size":[100,5,80]},{"op":"box","size":[80,5,60]}]}"#);
+}
