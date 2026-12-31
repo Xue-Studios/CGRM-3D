@@ -68,16 +68,34 @@ impl Vec3 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartSpec {
+    pub name: String,
+    #[serde(default)]
+    pub material: Option<String>,
+    #[serde(default)]
+    pub density_g_cm3: Option<f64>,
+    pub root: NodeSpec,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scene3DSpec {
     #[serde(default = "def_title")]
     pub title: String,
-    /// Optional explicit mesh resolution (voxels along longest axis, 24..144, default 72)
+    /// Optional explicit mesh resolution (voxels along longest axis, 24..144, default 76)
     #[serde(default = "def_res")]
     pub resolution: usize,
-    /// Material density in g/cm^3 for mass estimate (default 1.24 = PLA)
+    /// Optional named engineering material (e.g. "aluminum_6061", "steel_304", "pla", "copper")
+    #[serde(default)]
+    pub material: Option<String>,
+    /// Material density in g/cm^3 for mass estimate (default 1.24 = PLA; overridden by named material)
     #[serde(default = "def_density")]
     pub density_g_cm3: f64,
-    pub root: NodeSpec,
+    /// Single-part root node (standard CAD mode). Omit when using `parts` multi-part assembly mode.
+    #[serde(default)]
+    pub root: Option<NodeSpec>,
+    /// Multi-part assembly with per-part materials, collision/clearance analysis, and weighted physics.
+    #[serde(default)]
+    pub parts: Vec<PartSpec>,
 }
 
 fn def_title() -> String { "CGRM-3D Parametric Model".into() }
@@ -86,8 +104,8 @@ fn def_density() -> f64 { 1.24 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeSpec {
-    /// Primitives: "box" | "sphere" | "cylinder" | "cone" | "torus" | "capsule" | "hex_prism"
-    /// Operations: "union" | "subtract" | "intersect" | "polar_array" | "mirror" | "shell"
+    /// Primitives: "box" | "sphere" | "cylinder" | "cone" | "torus" | "capsule" | "hex_prism" | "strut"
+    /// Operations: "union" | "subtract" | "intersect" | "polar_array" | "linear_array" | "mirror" | "shell"
     pub op: String,
     #[serde(default)]
     pub translate: [f64; 3],
@@ -115,6 +133,10 @@ pub struct NodeSpec {
     pub height: Option<f64>,
     #[serde(default)]
     pub round: Option<f64>,
+    #[serde(default)]
+    pub from: Option<[f64; 3]>,
+    #[serde(default)]
+    pub to: Option<[f64; 3]>,
 
     // CSG / modifier parameters
     #[serde(default)]
@@ -124,6 +146,10 @@ pub struct NodeSpec {
     #[serde(default)]
     pub array_radius: Option<f64>,
     #[serde(default)]
+    pub step: Option<[f64; 3]>,
+    #[serde(default = "def_centered")]
+    pub centered: bool,
+    #[serde(default)]
     pub axis: Option<String>,
     #[serde(default)]
     pub thickness: Option<f64>,
@@ -132,6 +158,7 @@ pub struct NodeSpec {
 }
 
 fn def_scale() -> f64 { 1.0 }
+fn def_centered() -> bool { true }
 
 /// Compiled immutable 3D SDF node with precomputed rotation trig and conservative AABB.
 #[derive(Debug, Clone)]
@@ -155,10 +182,12 @@ enum NodeKind {
     Torus { major: f64, minor: f64 },
     Capsule { r: f64, half_h: f64 },
     HexPrism { r: f64, half_h: f64 },
+    Strut { a: Vec3, b: Vec3, r: f64 },
     Union { smooth_k: f64, children: Vec<CompiledNode> },
     Subtract { smooth_k: f64, children: Vec<CompiledNode> },
     Intersect { smooth_k: f64, children: Vec<CompiledNode> },
-    PolarArray { count: usize, radius: f64, axis: u8, child: Box<CompiledNode> },
+    PolarArray { count: usize, radius: f64, axis: u8, cos_sin: Vec<(f64, f64)>, child: Box<CompiledNode> },
+    LinearArray { offsets: Vec<Vec3>, child: Box<CompiledNode> },
     Mirror { axis: u8, child: Box<CompiledNode> },
     Shell { thickness: f64, child: Box<CompiledNode> },
 }
@@ -327,6 +356,19 @@ pub fn compile_node(spec: &NodeSpec, depth: usize) -> Result<CompiledNode, Strin
                 Vec3::new(ext, half_h, ext),
             )
         }
+        "strut" | "segment" | "bond" => {
+            let a_arr = spec.from.unwrap_or([0.0, 0.0, 0.0]);
+            let b_arr = spec.to.unwrap_or([0.0, 15.0, 0.0]);
+            let a = Vec3::new(a_arr[0], a_arr[1], a_arr[2]);
+            let b = Vec3::new(b_arr[0], b_arr[1], b_arr[2]);
+            let r = spec.radius.unwrap_or(2.0).max(0.1);
+            let pad = Vec3::new(r, r, r);
+            (
+                NodeKind::Strut { a, b, r },
+                a.min_comp(b).sub(pad),
+                a.max_comp(b).add(pad),
+            )
+        }
         "union" => {
             if spec.children.is_empty() {
                 return Err("'union' requires at least 1 child.".into());
@@ -391,6 +433,11 @@ pub fn compile_node(spec: &NodeSpec, depth: usize) -> Result<CompiledNode, Strin
             let count = spec.count.unwrap_or(6).clamp(2, 64);
             let radius = spec.array_radius.or(spec.radius).unwrap_or(0.0).max(0.0);
             let axis = parse_axis(spec.axis.as_deref());
+            let mut cos_sin = Vec::with_capacity(count);
+            for k in 0..count {
+                let ang = std::f64::consts::TAU * (k as f64) / (count as f64);
+                cos_sin.push((ang.cos(), ang.sin()));
+            }
             let c_ext = child
                 .bounds_min
                 .x
@@ -404,7 +451,27 @@ pub fn compile_node(spec: &NodeSpec, depth: usize) -> Result<CompiledNode, Strin
                 2 => (Vec3::new(-r_tot, -r_tot, child.bounds_min.z), Vec3::new(r_tot, r_tot, child.bounds_max.z)),
                 _ => (Vec3::new(-r_tot, child.bounds_min.y, -r_tot), Vec3::new(r_tot, child.bounds_max.y, r_tot)),
             };
-            (NodeKind::PolarArray { count, radius, axis, child: Box::new(child) }, bmin, bmax)
+            (NodeKind::PolarArray { count, radius, axis, cos_sin, child: Box::new(child) }, bmin, bmax)
+        }
+        "linear_array" => {
+            if spec.children.len() != 1 {
+                return Err("'linear_array' requires exactly 1 child.".into());
+            }
+            let child = compile_node(&spec.children[0], depth + 1)?;
+            let count = spec.count.unwrap_or(3).clamp(2, 64);
+            let st = spec.step.unwrap_or([10.0, 0.0, 0.0]);
+            let step_v = Vec3::new(st[0], st[1], st[2]);
+            let half_span = if spec.centered { (count as f64 - 1.0) * 0.5 } else { 0.0 };
+            let mut offsets = Vec::with_capacity(count);
+            let mut bmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+            let mut bmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for k in 0..count {
+                let off = step_v.mul(k as f64 - half_span);
+                bmin = bmin.min_comp(child.bounds_min.add(off));
+                bmax = bmax.max_comp(child.bounds_max.add(off));
+                offsets.push(off);
+            }
+            (NodeKind::LinearArray { offsets, child: Box::new(child) }, bmin, bmax)
         }
         "mirror" => {
             if spec.children.len() != 1 {
@@ -570,6 +637,14 @@ impl CompiledNode {
                 let d = d_hex.max(d_y).min(0.0) + d_hex.max(0.0).hypot(d_y.max(0.0));
                 (d, col)
             }
+            NodeKind::Strut { a, b, r } => {
+                // Exact 3D capsule segment from point A to point B (zero Euler angles needed!)
+                let pa = p.sub(*a);
+                let ba = b.sub(*a);
+                let denom = ba.dot(ba);
+                let h = if denom > 1e-12 { (pa.dot(ba) / denom).clamp(0.0, 1.0) } else { 0.0 };
+                (pa.sub(ba.mul(h)).len() - r, col)
+            }
             NodeKind::Union { smooth_k, children } => {
                 let (mut d, mut c) = children[0].eval(p, col);
                 for ch in &children[1..] {
@@ -600,25 +675,59 @@ impl CompiledNode {
                 }
                 (d, c)
             }
-            NodeKind::PolarArray { count, radius, axis, child } => {
+            NodeKind::PolarArray { count, radius, axis, cos_sin, child } => {
                 let (u, v, w) = match axis {
                     0 => (p.y, p.z, p.x),
                     2 => (p.x, p.y, p.z),
                     _ => (p.x, p.z, p.y),
                 };
-                let sector = std::f64::consts::TAU / *count as f64;
-                let ang = v.atan2(u);
-                let idx = (ang / sector).round();
-                let a = ang - idx * sector;
-                let r_pol = u.hypot(v);
-                let ru = r_pol * a.cos() - radius;
-                let rv = r_pol * a.sin();
-                let q = match axis {
-                    0 => Vec3::new(w, ru, rv),
-                    2 => Vec3::new(ru, rv, w),
-                    _ => Vec3::new(ru, w, rv),
-                };
-                child.eval(q, col)
+                if *count <= 32 {
+                    // Exact multi-instance union: ZERO sector-boundary slicing even for off-axis translates!
+                    let mut best_d = f64::INFINITY;
+                    let mut best_c = col;
+                    for &(ca, sa) in cos_sin {
+                        // Inverse-rotate (u, v) by -angle_k, then shift by -radius along local U
+                        let ru = u * ca + v * sa - radius;
+                        let rv = -u * sa + v * ca;
+                        let q = match axis {
+                            0 => Vec3::new(w, ru, rv),
+                            2 => Vec3::new(ru, rv, w),
+                            _ => Vec3::new(ru, w, rv),
+                        };
+                        let (d2, c2) = child.eval(q, col);
+                        if d2 < best_d {
+                            best_d = d2;
+                            best_c = c2;
+                        }
+                    }
+                    (best_d, best_c)
+                } else {
+                    let sector = std::f64::consts::TAU / *count as f64;
+                    let ang = v.atan2(u);
+                    let idx = (ang / sector).round();
+                    let a = ang - idx * sector;
+                    let r_pol = u.hypot(v);
+                    let ru = r_pol * a.cos() - radius;
+                    let rv = r_pol * a.sin();
+                    let q = match axis {
+                        0 => Vec3::new(w, ru, rv),
+                        2 => Vec3::new(ru, rv, w),
+                        _ => Vec3::new(ru, w, rv),
+                    };
+                    child.eval(q, col)
+                }
+            }
+            NodeKind::LinearArray { offsets, child } => {
+                let mut best_d = f64::INFINITY;
+                let mut best_c = col;
+                for &off in offsets {
+                    let (d2, c2) = child.eval(p.sub(off), col);
+                    if d2 < best_d {
+                        best_d = d2;
+                        best_c = c2;
+                    }
+                }
+                (best_d, best_c)
             }
             NodeKind::Mirror { axis, child } => {
                 let q = match axis {
@@ -646,6 +755,30 @@ impl CompiledNode {
     pub fn eval_root(&self, p: Vec3) -> (f64, [f64; 3]) {
         self.eval(p, DEFAULT_COLOR)
     }
+
+    /// Return the minimum `shell` thickness (in mm) anywhere in the scene tree, if any.
+    pub fn min_shell_thickness(&self) -> Option<f64> {
+        let local = match &self.kind {
+            NodeKind::Shell { thickness, child } => {
+                let t = thickness * self.scale;
+                match child.min_shell_thickness() {
+                    Some(ct) => Some(t.min(ct * self.scale)),
+                    None => Some(t),
+                }
+            }
+            NodeKind::Union { children, .. }
+            | NodeKind::Subtract { children, .. }
+            | NodeKind::Intersect { children, .. } => children
+                .iter()
+                .filter_map(|c| c.min_shell_thickness().map(|v| v * self.scale))
+                .reduce(f64::min),
+            NodeKind::PolarArray { child, .. }
+            | NodeKind::LinearArray { child, .. }
+            | NodeKind::Mirror { child, .. } => child.min_shell_thickness().map(|v| v * self.scale),
+            _ => None,
+        };
+        local
+    }
 }
 
 #[cfg(test)]
@@ -668,9 +801,13 @@ mod tests {
             minor_radius: None,
             height: None,
             round: None,
+            from: None,
+            to: None,
             smooth_k: 0.0,
             count: None,
             array_radius: None,
+            step: None,
+            centered: true,
             axis: None,
             thickness: None,
             children: vec![
@@ -688,9 +825,13 @@ mod tests {
                     minor_radius: None,
                     height: None,
                     round: None,
+                    from: None,
+                    to: None,
                     smooth_k: 0.0,
                     count: None,
                     array_radius: None,
+                    step: None,
+                    centered: true,
                     axis: None,
                     thickness: None,
                     children: vec![],
@@ -709,9 +850,13 @@ mod tests {
                     major_radius: None,
                     minor_radius: None,
                     round: None,
+                    from: None,
+                    to: None,
                     smooth_k: 0.0,
                     count: None,
                     array_radius: None,
+                    step: None,
+                    centered: true,
                     axis: None,
                     thickness: None,
                     children: vec![],

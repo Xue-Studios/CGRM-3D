@@ -1,15 +1,20 @@
 //! CGRM-3D: Deterministic pure-Rust float64 parametric CSG/SDF CAD engine,
-//! guaranteed-watertight Binary STL / OBJ mesher, and multi-view studio raymarcher.
+//! guaranteed-watertight Binary STL / GLB / OBJ mesher, multi-material assembly
+//! collision/clearance/physics analyzer, and multi-view studio raymarcher.
 
+pub mod assembly;
+pub mod materials;
 pub mod mesh;
 pub mod render;
 pub mod scene;
 
 use std::time::Instant;
 
+pub use assembly::{analyze_assembly, AssemblyReport, PairInteraction, PartSummary};
+pub use materials::{lookup_material, MaterialProps};
 pub use mesh::{extract_mesh, ExtractedMesh, GeometryDiagnostics};
 pub use render::render_studio_sheet_png;
-pub use scene::{compile_node, CompiledNode, NodeSpec, Scene3DSpec};
+pub use scene::{compile_node, CompiledNode, NodeSpec, PartSpec, Scene3DSpec};
 
 pub struct BuiltModel {
     pub compiled: CompiledNode,
@@ -17,10 +22,45 @@ pub struct BuiltModel {
     pub studio_png: Option<Vec<u8>>,
 }
 
-/// Compile a `Scene3DSpec` into a watertight STL/OBJ mesh, exact diagnostics, and optional 4-view PNG.
+/// Compile a `Scene3DSpec` (single-part `root` OR multi-part `parts` assembly)
+/// into a watertight STL/GLB/OBJ mesh, exact physical diagnostics, collision/clearance audit, and optional 4-view PNG.
 pub fn build_scene(spec: &Scene3DSpec, render_png: bool) -> Result<BuiltModel, String> {
-    let compiled = compile_node(&spec.root, 0)?;
-    let mut mesh = extract_mesh(&compiled, &spec.title, spec.resolution, spec.density_g_cm3)?;
+    let (effective_root, assembly_opt, mat_name, eff_density) = if !spec.parts.is_empty() {
+        let asm = analyze_assembly(&spec.parts, spec.resolution)?;
+        let mut children = Vec::with_capacity(spec.parts.len());
+        for ps in &spec.parts {
+            let mat = lookup_material(ps.material.as_deref(), ps.density_g_cm3.unwrap_or(spec.density_g_cm3));
+            let mut ch = ps.root.clone();
+            if ch.color.is_none() {
+                ch.color = Some(mat.default_color);
+            }
+            children.push(ch);
+        }
+        let mut union_root = node("union");
+        union_root.children = children;
+        let avg_rho = if asm.total_volume_cm3 > 1e-9 {
+            asm.total_mass_g / asm.total_volume_cm3
+        } else {
+            spec.density_g_cm3
+        };
+        (union_root, Some(asm), "multi_material_assembly".to_string(), avg_rho)
+    } else if let Some(ref r) = spec.root {
+        let mat = lookup_material(spec.material.as_deref(), spec.density_g_cm3);
+        (r.clone(), None, mat.name, mat.density_g_cm3)
+    } else {
+        return Err("Scene3DSpec must define either 'root' (single part) or non-empty 'parts' (assembly).".into());
+    };
+
+    let compiled = compile_node(&effective_root, 0)?;
+    let mut mesh = extract_mesh(&compiled, &spec.title, spec.resolution, eff_density)?;
+    mesh.diagnostics.material_name = mat_name;
+    if let Some(asm) = assembly_opt {
+        // Override global mass & weighted COM with exact multi-material values
+        mesh.diagnostics.estimated_mass_g = asm.total_mass_g;
+        mesh.diagnostics.center_of_mass_mm = asm.weighted_center_of_mass_mm;
+        mesh.diagnostics.assembly = Some(asm);
+    }
+
     let studio_png = if render_png {
         let t0 = Instant::now();
         let png = render_studio_sheet_png(&compiled, &mesh.diagnostics)?;
@@ -32,47 +72,38 @@ pub fn build_scene(spec: &Scene3DSpec, render_png: bool) -> Result<BuiltModel, S
     Ok(BuiltModel { compiled, mesh, studio_png })
 }
 
-/// Compact system prompt (<450 tokens) teaching any local or cloud LLM to emit
-/// valid deterministic `CGRM-3D` parametric CAD / scientific 3D JSON.
-pub const LLM_3D_SYSTEM_PROMPT: &str = r##"You are a deterministic 3D CAD & scientific geometry engineer using CGRM-3D (units: millimeters, Y-up).
-Output ONLY a valid JSON object matching this exact schema (no prose outside JSON):
-{
-  "title": "Short English Title",
-  "resolution": 76,
-  "density_g_cm3": 1.24,
-  "root": {
-    "op": "subtract",
-    "children": [
-      { "op": "cylinder", "radius": 24, "height": 10, "round": 1.2, "color": "#38BDF8" },
-      { "op": "cylinder", "radius": 8, "height": 16, "color": "#F59E0B" },
-      {
-        "op": "polar_array",
-        "count": 6,
-        "array_radius": 16,
-        "axis": "y",
-        "children": [{ "op": "cylinder", "radius": 2.6, "height": 16 }]
-      }
-    ]
-  }
-}
-Primitives (all support optional translate:[x,y,z], rotate_deg:[rx,ry,rz], scale, color:"#RRGGBB"):
+/// Anti-anchoring system prompt teaching any local or cloud LLM to emit exact deterministic
+/// `CGRM-3D` v0.2 parametric CAD, molecular models, and multi-material collision-checked assemblies.
+pub const LLM_3D_SYSTEM_PROMPT: &str = r##"You translate the USER'S EXACT 3D engineering or scientific request into ONE valid JSON object for CGRM-3D v0.2 (units: millimeters, Y-up).
+NEVER copy placeholder values; ALWAYS use the user's exact dimensions, counts, materials, and positions. Output ONLY valid JSON.
+
+Schema A — Single solid part:
+{"title":"<SHORT_TITLE>","resolution":80,"material":"<pla|aluminum_6061|steel_304|titanium_ti64|copper|brass|carbon_fiber|oak_wood|water>","root":{ ... }}
+
+Schema B — Multi-part assembly (computes per-part mass, COLLISION/CLEARANCE gaps, weighted COM, tipping stability & CGRM-Sci SI handoff):
+{"title":"<SHORT_TITLE>","resolution":76,"parts":[{"name":"<PART_1>","material":"aluminum_6061","root":{...}},{"name":"<PART_2>","material":"steel_304","root":{...}}]}
+
+Primitives (all accept optional translate:[x,y,z], rotate_deg:[rx,ry,rz], scale, color:"#RRGGBB"):
 - "box": size:[sx,sy,sz], round?
 - "sphere": radius
-- "cylinder": radius, height, round? (along Y axis; rotate_deg:[90,0,0] for Z or [0,0,90] for X)
+- "cylinder": radius, height, round? (along Y; rotate_deg:[90,0,0] for Z, [0,0,90] for X)
 - "cone": radius_bottom, radius_top, height
 - "torus": major_radius, minor_radius
 - "capsule": radius, height
-- "hex_prism": radius, height (hexagonal nut/bolt/prism along Y)
+- "hex_prism": radius, height
+- "strut": from:[x1,y1,z1], to:[x2,y2,z2], radius (connects any two 3D points with ZERO Euler angles — ideal for chemical bonds, trusses, legs!)
+
 Operations:
-- "union": children:[...], smooth_k? (smooth fillet blend in mm)
-- "subtract": children:[base, cutter1, ...], smooth_k? (cutters must extend slightly beyond base walls for clean through-holes)
+- "union": children:[...], smooth_k?
+- "subtract": children:[base, cutter1, ...], smooth_k? (cutters should extend slightly beyond walls for clean through-holes)
 - "intersect": children:[a, b, ...], smooth_k?
-- "polar_array": count (2..64), array_radius, axis:"x"|"y"|"z", children:[single_child]
-- "mirror": axis:"x"|"y"|"z", children:[single_child]
-- "shell": thickness, children:[single_child]"##;
+- "polar_array": count (2..64), array_radius, axis:"x"|"y"|"z", children:[child] (exact multi-instance up to 32, zero sector slicing!)
+- "linear_array": count (2..64), step:[dx,dy,dz], centered:true|false, children:[child] (ideal for heatsink fins, grids, bolt rows!)
+- "mirror": axis:"x"|"y"|"z", children:[child]
+- "shell": thickness, children:[child]"##;
 
 pub fn list_presets() -> &'static [&'static str] {
-    &["gear", "flange", "benzene", "gyro_core"]
+    &["gear", "flange", "benzene", "gyro_core", "heatsink", "shaft_assembly"]
 }
 
 fn node(op: &str) -> NodeSpec {
@@ -90,9 +121,13 @@ fn node(op: &str) -> NodeSpec {
         minor_radius: None,
         height: None,
         round: None,
+        from: None,
+        to: None,
         smooth_k: 0.0,
         count: None,
         array_radius: None,
+        step: None,
+        centered: true,
         axis: None,
         thickness: None,
         children: Vec::new(),
@@ -158,8 +193,10 @@ pub fn preset_spec(name: &str) -> Result<Scene3DSpec, String> {
             Ok(Scene3DSpec {
                 title: "PARAMETRIC 14-TOOTH SPUR GEAR (KEYED HUB)".into(),
                 resolution: 88,
-                density_g_cm3: 7.85, // Steel
-                root,
+                material: Some("steel_304".into()),
+                density_g_cm3: 7.93,
+                root: Some(root),
+                parts: vec![],
             })
         }
 
@@ -225,8 +262,10 @@ pub fn preset_spec(name: &str) -> Result<Scene3DSpec, String> {
             Ok(Scene3DSpec {
                 title: "BEARING MOUNTING FLANGE (FILLETED GUSSETS)".into(),
                 resolution: 84,
-                density_g_cm3: 2.70, // 6061 Aluminum
-                root,
+                material: Some("aluminum_6061".into()),
+                density_g_cm3: 2.70,
+                root: Some(root),
+                parts: vec![],
             })
         }
 
@@ -290,8 +329,10 @@ pub fn preset_spec(name: &str) -> Result<Scene3DSpec, String> {
             Ok(Scene3DSpec {
                 title: "BENZENE C6H6 MOLECULAR MODEL (AROMATIC PI-RINGS)".into(),
                 resolution: 86,
+                material: Some("pla".into()),
                 density_g_cm3: 1.24,
-                root,
+                root: Some(root),
+                parts: vec![],
             })
         }
 
@@ -352,8 +393,104 @@ pub fn preset_spec(name: &str) -> Result<Scene3DSpec, String> {
             Ok(Scene3DSpec {
                 title: "CSG GYROSCOPIC CAGE & FLOATING CORE".into(),
                 resolution: 84,
+                material: Some("pla".into()),
                 density_g_cm3: 1.24,
-                root,
+                root: Some(root),
+                parts: vec![],
+            })
+        }
+
+        // 5. Extruded Aluminum CPU Heatsink (v0.2 linear_array fins + corner mounting bores)
+        "heatsink" => {
+            let mut base = node("box");
+            base.size = Some([50.0, 6.0, 50.0]);
+            base.round = Some(1.0);
+            base.translate = [0.0, 3.0, 0.0];
+            base.color = Some("#94A3B8".into());
+
+            let mut fin = node("box");
+            fin.size = Some([2.6, 20.0, 46.0]);
+            fin.round = Some(0.5);
+            fin.translate = [0.0, 15.0, 0.0];
+            fin.color = Some("#CBD5E1".into());
+
+            let mut fins = node("linear_array");
+            fins.count = Some(7);
+            fins.step = Some([5.4, 0.0, 0.0]);
+            fins.centered = true;
+            fins.children = vec![fin];
+
+            let mut body = node("union");
+            body.smooth_k = 0.6;
+            body.children = vec![base, fins];
+
+            let mut hole = node("cylinder");
+            hole.radius = Some(2.2);
+            hole.height = Some(14.0);
+            hole.translate = [20.5, 3.0, 20.5];
+            hole.color = Some("#F59E0B".into());
+
+            let mut holes = node("polar_array");
+            holes.count = Some(4);
+            holes.array_radius = Some(0.0);
+            holes.axis = Some("y".into());
+            holes.children = vec![hole];
+
+            let mut root = node("subtract");
+            root.children = vec![body, holes];
+
+            Ok(Scene3DSpec {
+                title: "ALUMINUM CPU HEATSINK (7 LINEAR FINS)".into(),
+                resolution: 88,
+                material: Some("aluminum_6061".into()),
+                density_g_cm3: 2.70,
+                root: Some(root),
+                parts: vec![],
+            })
+        }
+
+        // 6. Bi-Material Mechanical Shaft-in-Housing Assembly (Exact Clearance + Weighted COM + Stability)
+        "shaft_assembly" => {
+            let mut block = node("box");
+            block.size = Some([44.0, 24.0, 44.0]);
+            block.round = Some(2.0);
+            block.color = Some("#38BDF8".into());
+
+            let mut bore = node("cylinder");
+            bore.radius = Some(8.5);
+            bore.height = Some(34.0);
+            bore.color = Some("#0EA5E9".into());
+
+            let mut housing = node("subtract");
+            housing.children = vec![block, bore];
+
+            let mut shaft = node("cylinder");
+            shaft.radius = Some(8.0); // 0.50 mm radial clearance!
+            shaft.height = Some(48.0);
+            shaft.round = Some(0.8);
+            shaft.translate = [0.0, 6.0, 0.0];
+            shaft.color = Some("#F59E0B".into());
+
+            Ok(Scene3DSpec {
+                title: "BI-MATERIAL HOUSING + SHAFT CLEARANCE ASSEMBLY".into(),
+                resolution: 76,
+                material: None,
+                density_g_cm3: 2.70,
+                root: None,
+                parts: vec![
+                    PartSpec {
+                        name: "aluminum_housing".into(),
+                        material: Some("aluminum_6061".into()),
+                        density_g_cm3: None,
+                        root: housing,
+                    },
+                    PartSpec {
+                        name: "steel_shaft".into(),
+                        material: Some("steel_304".into()),
+                        density_g_cm3: None,
+                        root: shaft,
+                    },
+                ],
             })
         }
 

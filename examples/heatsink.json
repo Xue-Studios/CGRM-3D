@@ -1,0 +1,254 @@
+{
+  "title": "ALUMINUM CPU HEATSINK (7 LINEAR FINS)",
+  "resolution": 88,
+  "material": "aluminum_6061",
+  "density_g_cm3": 2.7,
+  "root": {
+    "op": "subtract",
+    "translate": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "rotate_deg": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "scale": 1.0,
+    "color": null,
+    "size": null,
+    "radius": null,
+    "radius_bottom": null,
+    "radius_top": null,
+    "major_radius": null,
+    "minor_radius": null,
+    "height": null,
+    "round": null,
+    "from": null,
+    "to": null,
+    "smooth_k": 0.0,
+    "count": null,
+    "array_radius": null,
+    "step": null,
+    "centered": true,
+    "axis": null,
+    "thickness": null,
+    "children": [
+      {
+        "op": "union",
+        "translate": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotate_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": 1.0,
+        "color": null,
+        "size": null,
+        "radius": null,
+        "radius_bottom": null,
+        "radius_top": null,
+        "major_radius": null,
+        "minor_radius": null,
+        "height": null,
+        "round": null,
+        "from": null,
+        "to": null,
+        "smooth_k": 0.6,
+        "count": null,
+        "array_radius": null,
+        "step": null,
+        "centered": true,
+        "axis": null,
+        "thickness": null,
+        "children": [
+          {
+            "op": "box",
+            "translate": [
+              0.0,
+              3.0,
+              0.0
+            ],
+            "rotate_deg": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "scale": 1.0,
+            "color": "#94A3B8",
+            "size": [
+              50.0,
+              6.0,
+              50.0
+            ],
+            "radius": null,
+            "radius_bottom": null,
+            "radius_top": null,
+            "major_radius": null,
+            "minor_radius": null,
+            "height": null,
+            "round": 1.0,
+            "from": null,
+            "to": null,
+            "smooth_k": 0.0,
+            "count": null,
+            "array_radius": null,
+            "step": null,
+            "centered": true,
+            "axis": null,
+            "thickness": null,
+            "children": []
+          },
+          {
+            "op": "linear_array",
+            "translate": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "rotate_deg": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "scale": 1.0,
+            "color": null,
+            "size": null,
+            "radius": null,
+            "radius_bottom": null,
+            "radius_top": null,
+            "major_radius": null,
+            "minor_radius": null,
+            "height": null,
+            "round": null,
+            "from": null,
+            "to": null,
+            "smooth_k": 0.0,
+            "count": 7,
+            "array_radius": null,
+            "step": [
+              5.4,
+              0.0,
+              0.0
+            ],
+            "centered": true,
+            "axis": null,
+            "thickness": null,
+            "children": [
+              {
+                "op": "box",
+                "translate": [
+                  0.0,
+                  15.0,
+                  0.0
+                ],
+                "rotate_deg": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "scale": 1.0,
+                "color": "#CBD5E1",
+                "size": [
+                  2.6,
+                  20.0,
+                  46.0
+                ],
+                "radius": null,
+                "radius_bottom": null,
+                "radius_top": null,
+                "major_radius": null,
+                "minor_radius": null,
+                "height": null,
+                "round": 0.5,
+                "from": null,
+                "to": null,
+                "smooth_k": 0.0,
+                "count": null,
+                "array_radius": null,
+                "step": null,
+                "centered": true,
+                "axis": null,
+                "thickness": null,
+                "children": []
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "op": "polar_array",
+        "translate": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "rotate_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "scale": 1.0,
+        "color": null,
+        "size": null,
+        "radius": null,
+        "radius_bottom": null,
+        "radius_top": null,
+        "major_radius": null,
+        "minor_radius": null,
+        "height": null,
+        "round": null,
+        "from": null,
+        "to": null,
+        "smooth_k": 0.0,
+        "count": 4,
+        "array_radius": 0.0,
+        "step": null,
+        "centered": true,
+        "axis": "y",
+        "thickness": null,
+        "children": [
+          {
+            "op": "cylinder",
+            "translate": [
+              20.5,
+              3.0,
+              20.5
+            ],
+            "rotate_deg": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "scale": 1.0,
+            "color": "#F59E0B",
+            "size": null,
+            "radius": 2.2,
+            "radius_bottom": null,
+            "radius_top": null,
+            "major_radius": null,
+            "minor_radius": null,
+            "height": 14.0,
+            "round": null,
+            "from": null,
+            "to": null,
+            "smooth_k": 0.0,
+            "count": null,
+            "array_radius": null,
+            "step": null,
+            "centered": true,
+            "axis": null,
+            "thickness": null,
+            "children": []
+          }
+        ]
+      }
+    ]
+  },
+  "parts": []
+}

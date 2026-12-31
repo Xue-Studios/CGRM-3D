@@ -1,11 +1,11 @@
 [package]
 name = "cgrm-3d"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["Xue Studios LLC <contact@xuestudios.com>"]
 license = "Apache-2.0"
 homepage = "https://xuestudios.com"
-description = "Deterministic float64 parametric 3D CSG/SDF CAD engine, watertight STL/OBJ mesher, studio raymarcher, and geometric diagnostics for LLMs"
+description = "Deterministic float64 parametric 3D CSG/SDF CAD engine, watertight STL/GLB/OBJ mesher, multi-material collision/clearance assembly physics, studio raymarcher, and CGRM-Sci SI handoff"
 
 [dependencies]
 png = "0.17"

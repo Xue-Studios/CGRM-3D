@@ -1,12 +1,12 @@
 # CGRM-3D
 
-> **Deterministic `float64` parametric 3D CSG/SDF CAD engine, guaranteed-watertight Binary `.STL`/`.GLB`/`.OBJ` mesher, multi-view studio raymarcher, and exact geometric diagnostics for LLMs.**
+> **Deterministic `float64` parametric 3D CSG/SDF CAD engine, guaranteed-watertight Binary `.STL`/`.GLB`/`.OBJ` mesher, multi-material assembly collision/clearance/physics analyzer, `CGRM-Sci` SI handoff, and multi-view studio raymarcher for LLMs.**
 
-`CGRM-3D` is a modular, zero-eval, pure-Rust 3D geometry coprocessor built by **Xue Studios LLC** to plug cleanly into any local or cloud LLM pipeline (including `CGRM-Lab`, MCP servers, or standalone CLIs). An LLM emits a compact parametric CSG JSON tree (`~190–450` tokens), and `CGRM-3D` compiles it deterministically in IEEE-754 `float64` millimeters into:
+`CGRM-3D` v0.2.0 is a modular, zero-eval, pure-Rust 3D geometry & physical assembly coprocessor (`~785 KB` release binary) built by **Xue Studios LLC** to plug cleanly into any local or cloud LLM pipeline (including `CGRM-Lab`, MCP servers, or standalone CLIs). An LLM emits a compact parametric CSG or multi-part `assembly` JSON tree, and `CGRM-3D` compiles it deterministically in IEEE-754 `float64` millimeters into:
 
-1. **Watertight Binary `.STL`, Colored Binary glTF 2.0 `.GLB`, and Wavefront `.OBJ`** via 6-tetrahedron Kuhn Marching Tetrahedra (`0` ambiguous cracks, bit-exact `SHA-256`).
+1. **Watertight Binary `.STL`, Colored Binary glTF 2.0 `.GLB`, and Wavefront `.OBJ`** via 6-tetrahedron Kuhn Marching Tetrahedra with **Simulation of Simplicity** + exact grid-edge topological keys (`0` seam cracks, bit-exact `SHA-256`).
 2. **`1600×900` 4-View Studio Engineering Sheet `.PNG`** (Hero 3/4 isometric perspective with PBR lighting, soft shadows & 5-tap SDF AO + Front/Top/Side orthographic views).
-3. **Exact Geometric Diagnostics JSON ("3D Calipers"):** `volume_cm3`, `surface_area_mm2`, `dimensions_mm`, `center_of_mass_mm`, `watertight`, `open_boundary_edges`, `connected_components`, `floating_parts_warning`, `estimated_mass_g`, `stl_sha256`.
+3. **Exact Physical Diagnostics & Multi-Material Assembly Audit ("3D Calipers + Physics"):** `volume_cm3`, `surface_area_mm2`, `dimensions_mm`, `center_of_mass_mm`, `inertia_diagonal_kg_m2`, `voxel_size_mm`, `watertight`, `connected_components` (external solids) vs `internal_cavities`, `thin_wall_warning`, 13 built-in engineering materials (`aluminum_6061`, `steel_304`, `titanium_ti64`, `copper`, `pla`, `carbon_fiber`, etc.), pairwise **`COLLISION` / `TOUCHING` / `CLEARANCE`** audit (`penetration_mm`, `interference_mm3`, `clearance_mm`), `tipping_stable`, and canonical SI **`sci_handoff`** quantities ready for the core `CGRM` physics/chemistry kernel.
 
 ---
 
@@ -26,6 +26,24 @@
 
 ### Live Zero-Shot Local 7B LLM Generation — M16 Flanged Hex Nut (`196` output tokens · `2.48 s` LLM + `62 ms` Rust)
 ![Zero-Shot Local 7B M16 Flanged Hex Nut](docs/assets/ab_nut_7b.png)
+
+### Extruded Aluminum CPU Heatsink — `linear_array` + Exact Corner Bores (`v0.2.0` · `50×25×50 mm`)
+![Aluminum CPU Heatsink 4-View Studio Sheet](docs/assets/heatsink.png)
+
+### Bi-Material Housing + Steel Shaft Assembly — `0.487 mm` Clearance Audit & Weighted COM (`v0.2.0`)
+![Bi-Material Housing and Shaft Assembly](docs/assets/shaft_assembly.png)
+
+---
+
+## Pure-Rust Precision & Assembly Stress Tests (v0.2.0)
+
+| Benchmark | Exact Reference | `CGRM-3D v0.2.0` Measured | Result |
+| :--- | :--- | :--- | :--- |
+| **Hollow Cylinder (`R=20, r=5, H=20 mm`, `res=144`)** | `23,561.94 mm³`, `[40, 20, 40] mm` | `23,556.92 mm³` (**`0.021%` error**), `[40, 20, 40] mm` | `watertight: true` (`0` open edges, `221.6 ms`) |
+| **3 Disconnected Solids (Box-on-Grid SoS)** | `3` external solids, `0` open edges | `external_solids: 3`, `watertight: true`, `floating_warn: true` | `0` seam cracks |
+| **Closed `shell` (`1.0 mm` wall, `res=144`)** | `1` solid, `1` cavity (NOT floating) | `external_solids: 1`, `internal_cavities: 1`, `floating_warn: false` | Exact cavity classification + `thin_wall_warning` |
+| **Off-Axis `polar_array` (4× `R=4, H=10 mm`)** | `2,010.6 mm³` | `1,995.4 mm³` (`0.76%` error, `0%` sector clipping) | Fixed multi-instance evaluation |
+| **Bi-Material `shaft_assembly` (Al 6061 + Steel 304)** | `0.500 mm` radial clearance | `CLEARANCE = 0.487 mm` (`13 µm` error), `185.89 g`, `tipping_stable: true` | Full `sci_handoff` SI output |
 
 ---
 
@@ -50,6 +68,8 @@ cargo build --release
 ./target/release/cgrm-3d preset flange --stl renders/flange.stl --glb renders/flange.glb --png renders/flange.png
 ./target/release/cgrm-3d preset benzene --stl renders/benzene.stl --glb renders/benzene.glb --png renders/benzene.png
 ./target/release/cgrm-3d preset gyro_core --stl renders/gyro_core.stl --glb renders/gyro_core.glb --png renders/gyro_core.png
+./target/release/cgrm-3d preset heatsink --stl renders/heatsink.stl --glb renders/heatsink.glb --png renders/heatsink.png
+./target/release/cgrm-3d preset shaft_assembly --stl renders/shaft_assembly.stl --glb renders/shaft_assembly.glb --png renders/shaft_assembly.png
 
 # Build custom LLM JSON model
 ./target/release/cgrm-3d build --in examples/gear.json --stl out.stl --glb out.glb --png out.png

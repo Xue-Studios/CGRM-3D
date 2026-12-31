@@ -8,7 +8,7 @@ use cgrm_3d::{build_scene, list_presets, preset_spec, Scene3DSpec, LLM_3D_SYSTEM
 
 fn usage() {
     eprintln!(
-        "cgrm-3d v0.1.0 — Deterministic float64 3D CAD, STL/OBJ/GLB & Studio Renderer\n\
+        "cgrm-3d v0.2.0 — Deterministic float64 3D CAD, Multi-Material Assembly & Studio Renderer\n\
          \n\
          USAGE:\n\
            cgrm-3d preset <name> [--stl out.stl] [--glb out.glb] [--obj out.obj] [--png out.png] [--json-out spec.json]\n\
