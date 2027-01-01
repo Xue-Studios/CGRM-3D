@@ -131,16 +131,28 @@ fn estimate_normal(root: &CompiledNode, p: Vec3, eps: f64) -> Vec3 {
     k1.mul(d1).add(k2.mul(d2)).add(k3.mul(d3)).add(k4.mul(d4)).normalize()
 }
 
+/// Whether the surface at distance `h` from `p` has material behind it. A cut as long as its piece leaves a place where
+/// the distance is 0 and nothing is solid, and that isn't a surface.
+fn is_solid_behind(root: &CompiledNode, p: Vec3, h: f64, eps: f64) -> bool {
+    // The taps stay on this side of it, because on both sides of a place without material the distance grows.
+    let to_it = estimate_normal(root, p, (h * 0.4).clamp(1e-7, eps)).mul(-1.0);
+    [0.05, 0.3, 1.0].iter().any(|k| root.eval_dist(p.add(to_it.mul(h + eps * k))) < 0.0)
+}
+
 #[inline]
 fn soft_shadow(root: &CompiledNode, ro: Vec3, rd: Vec3, t_min: f64, t_max: f64, k: f64) -> f64 {
     let mut res = 1.0_f64;
     let mut t = t_min;
     for _ in 0..40 {
         let h = root.eval_dist(ro.add(rd.mul(t)));
-        if h < 1e-3 {
+        if h < -1e-9 {
             return 0.08;
         }
-        res = res.min(k * h / t);
+        // Only what would make it darker is looked at, so that a picture takes as long as before.
+        let light = k * h / t;
+        if light < res && is_solid_behind(root, ro.add(rd.mul(t)), h, t_min * 0.25) {
+            res = light;
+        }
         t += h.max(t_min * 0.5);
         if t > t_max {
             break;
@@ -150,13 +162,16 @@ fn soft_shadow(root: &CompiledNode, ro: Vec3, rd: Vec3, t_min: f64, t_max: f64, 
 }
 
 #[inline]
-fn calc_ao(root: &CompiledNode, p: Vec3, n: Vec3, scale: f64) -> f64 {
+fn calc_ao(root: &CompiledNode, p: Vec3, n: Vec3, scale: f64, eps: f64) -> f64 {
     let mut occ = 0.0_f64;
     let mut sca = 1.0_f64;
     for i in 1..=5 {
         let h = scale * 0.022 * i as f64;
-        let d = root.eval_dist(p.add(n.mul(h)));
-        occ += (h - d) * sca;
+        let q = p.add(n.mul(h));
+        let d = root.eval_dist(q);
+        if d < h * 0.98 && is_solid_behind(root, q, d.max(0.0), eps) {
+            occ += (h - d) * sca;
+        }
         sca *= 0.72;
     }
     (1.0 - 2.4 * occ / scale.max(1.0)).clamp(0.18, 1.0)
@@ -176,14 +191,24 @@ fn shade_ray(
     let mut hit_obj = false;
     let mut obj_col = [0.5, 0.7, 0.9];
 
-    for _ in 0..120 {
-        let p = ro.add(rd.mul(t));
-        let (d, c) = root.eval_root(p);
-        if d < eps {
+    // It hits where it goes in, and not where it comes near: see `is_solid_behind`.
+    let mut outside = 0.0_f64;
+    for _ in 0..240 {
+        let (d, c) = root.eval_root(ro.add(rd.mul(t)));
+        if d < -1e-9 {
             hit_obj = true;
             obj_col = c;
+            for _ in 0..24 {
+                let middle = 0.5 * (outside + t);
+                if root.eval_dist(ro.add(rd.mul(middle))) < 0.0 {
+                    t = middle;
+                } else {
+                    outside = middle;
+                }
+            }
             break;
         }
+        outside = t;
         t += d.max(eps * 0.7);
         if t > max_dist {
             break;
@@ -227,7 +252,7 @@ fn shade_ray(
         let p = ro.add(rd.mul(t));
         let n = estimate_normal(root, p, eps * 1.4);
         let view = rd.mul(-1.0);
-        let ao = calc_ao(root, p, n, scene_scale);
+        let ao = calc_ao(root, p, n, scene_scale, eps);
         let sh = soft_shadow(root, p.add(n.mul(eps * 3.5)), l_key, eps * 4.0, scene_scale * 2.5, 12.0);
 
         let diff_key = n.dot(l_key).max(0.0) * sh;
