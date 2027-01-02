@@ -277,3 +277,48 @@ fn the_resolution_that_an_error_asks_for_is_enough() {
     // A plain frame needs no higher resolution than the usual one
     root(r#"{"op":"subtract","children":[{"op":"box","size":[100,5,80]},{"op":"box","size":[80,5,60]}]}"#);
 }
+
+const WIDE: usize = 1600;
+
+/// The four views of a piece, as red, green and blue.
+fn picture(node: &str) -> Vec<[u8; 3]> {
+    let spec: Scene3DSpec = serde_json::from_str(&format!(r#"{{"material":"pla","root":{node}}}"#)).unwrap();
+    let bytes = build_scene(&spec, true).unwrap_or_else(|e| panic!("{node}\n{e}")).studio_png.expect("a picture");
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().unwrap();
+    let mut rgb = vec![0; reader.output_buffer_size()];
+    reader.next_frame(&mut rgb).unwrap();
+    rgb.chunks_exact(3).map(|p| [p[0], p[1], p[2]]).collect()
+}
+
+/// The same solid cut in two ways has the same picture, whatever is left of the cutter outside of it.
+fn same_picture(flush: &str, longer: &str) -> Vec<[u8; 3]> {
+    let (a, b) = (picture(flush), picture(longer));
+    // The header has the hash of each one.
+    let views = || a.iter().zip(&b).skip(WIDE * 90);
+    let other = views().filter(|(p, q)| p.iter().zip(*q).any(|(x, y)| x.abs_diff(*y) > 20)).count();
+    assert!(other * 250 < views().count(), "{other} pixels of {} are not the same\n{flush}", views().count());
+    a
+}
+
+#[test]
+fn a_cut_as_long_as_its_piece_leaves_an_open_hole() {
+    // The middle of the view from above, and a corner of it where there is nothing
+    let (middle, nothing) = (WIDE * 484 + 1335, WIDE * 600 + 1100);
+    let less = |piece: &str, cut: &str| format!(r#"{{"op":"subtract","children":[{piece},{cut}]}}"#);
+    let plate = r#"{"op":"box","size":[60,20,40]}"#;
+
+    let wheel = r#"{"op":"cylinder","radius":316,"height":205}"#;
+    let ring = same_picture(&less(wheel, r#"{"op":"cylinder","radius":203,"height":205}"#), &less(wheel, r#"{"op":"cylinder","radius":203,"height":260}"#));
+    assert_eq!(ring[middle], ring[nothing], "the hole of a cylinder");
+
+    let frame = same_picture(&less(plate, r#"{"op":"box","size":[20,20,20]}"#), &less(plate, r#"{"op":"box","size":[20,30,20]}"#));
+    assert_eq!(frame[middle], frame[nothing], "the hole of a box");
+
+    // It ends at the face above, and goes out through the one below.
+    let one = same_picture(&less(plate, r#"{"op":"cylinder","radius":9,"height":25,"translate":[0,-2.5,0]}"#), &less(plate, r#"{"op":"cylinder","radius":9,"height":30}"#));
+    assert_eq!(one[middle], one[nothing], "a hole that ends at one face");
+
+    // From the face above to the middle of the piece: there is a bottom to see.
+    let blind = same_picture(&less(plate, r#"{"op":"box","size":[20,10,20],"translate":[0,5,0]}"#), &less(plate, r#"{"op":"box","size":[20,14,20],"translate":[0,7,0]}"#));
+    assert_ne!(blind[middle], blind[nothing], "the bottom of a hole that doesn't go through");
+}
